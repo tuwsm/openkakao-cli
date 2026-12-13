@@ -29,7 +29,7 @@ impl SendTransport for AxSendTransport {
     fn send(&mut self, chat_name: &str, message: &str) -> TransportOutcome {
         match crate::ax_send::send_via_ax_classified(chat_name, message) {
             Ok(crate::ax_send::AxDeliveryOutcome::Verified) => TransportOutcome::Verified,
-            Ok(crate::ax_send::AxDeliveryOutcome::Uncertain { reason }) => {
+            Ok(crate::ax_send::AxDeliveryOutcome::Uncertain { reason, .. }) => {
                 TransportOutcome::Uncertain { reason }
             }
             Err(error) => TransportOutcome::NotSent {

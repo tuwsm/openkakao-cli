@@ -191,7 +191,118 @@ impl std::error::Error for SignedError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Verified,
-    Uncertain,
+    Uncertain(UncertainWhy),
+}
+
+/// Which branch made a delivery uncertain (plan 090 CAP-1). A closed enum on purpose:
+/// the token printed for it comes from here and never from an error string, because
+/// upstream messages embed the room name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncertainWhy {
+    /// The Return key event could not be delivered.
+    ReturnFailed,
+    /// The conversation table could not be read after Return.
+    TableReadFailed,
+    /// The target window could not be told apart after Return.
+    WindowAmbiguous,
+    /// No new outgoing bubble appeared within the verify wait.
+    NoBubble,
+}
+
+impl UncertainWhy {
+    pub const ALL: [UncertainWhy; 4] = [
+        UncertainWhy::ReturnFailed,
+        UncertainWhy::TableReadFailed,
+        UncertainWhy::WindowAmbiguous,
+        UncertainWhy::NoBubble,
+    ];
+
+    pub fn token(self) -> &'static str {
+        match self {
+            UncertainWhy::ReturnFailed => "WHY_RETURN_FAILED",
+            UncertainWhy::TableReadFailed => "WHY_TABLE_READ_FAILED",
+            UncertainWhy::WindowAmbiguous => "WHY_WINDOW_AMBIGUOUS",
+            UncertainWhy::NoBubble => "WHY_NO_BUBBLE",
+        }
+    }
+}
+
+/// Which branch made opening the chat fail (plan 090 CAP-1). Chosen from the same
+/// fixed substrings `classify_send_error` uses for `CHAT_OPEN_FAILED`; the error text
+/// itself is discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenWhy {
+    NotAxVisible,
+    RowSelectFailed,
+    RowVerifyFailed,
+    RowOpenFailed,
+    DoubleClickFailed,
+    FrontFailed,
+    NotFrontmost,
+}
+
+impl OpenWhy {
+    pub const ALL: [OpenWhy; 7] = [
+        OpenWhy::NotAxVisible,
+        OpenWhy::RowSelectFailed,
+        OpenWhy::RowVerifyFailed,
+        OpenWhy::RowOpenFailed,
+        OpenWhy::DoubleClickFailed,
+        OpenWhy::FrontFailed,
+        OpenWhy::NotFrontmost,
+    ];
+
+    pub fn token(self) -> &'static str {
+        match self {
+            OpenWhy::NotAxVisible => "WHY_NOT_AX_VISIBLE",
+            OpenWhy::RowSelectFailed => "WHY_ROW_SELECT_FAILED",
+            OpenWhy::RowVerifyFailed => "WHY_ROW_VERIFY_FAILED",
+            OpenWhy::RowOpenFailed => "WHY_ROW_OPEN_FAILED",
+            OpenWhy::DoubleClickFailed => "WHY_DOUBLE_CLICK_FAILED",
+            OpenWhy::FrontFailed => "WHY_FRONT_FAILED",
+            OpenWhy::NotFrontmost => "WHY_NOT_FRONTMOST",
+        }
+    }
+}
+
+/// A reason token source: only the two result codes that have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Open(OpenWhy),
+    Uncertain(UncertainWhy),
+}
+
+impl Why {
+    pub fn token(self) -> &'static str {
+        match self {
+            Why::Open(w) => w.token(),
+            Why::Uncertain(w) => w.token(),
+        }
+    }
+
+    /// The only result code this reason may precede.
+    pub fn code(self) -> Code {
+        match self {
+            Why::Open(_) => Code::ChatOpenFailed,
+            Why::Uncertain(_) => Code::SendUncertain,
+        }
+    }
+}
+
+/// What `signed-send` prints: the result code line is always last; a `WHY_<name>` line
+/// goes right before it only when the reason belongs to that code (`CHAT_OPEN_FAILED`
+/// or `SEND_UNCERTAIN`). Every other code prints the code line alone.
+pub fn render_result(code: Code, why: Option<Why>) -> String {
+    let mut out = String::new();
+    if let Some(w) = why {
+        if w.code() == code {
+            out.push_str(w.token());
+            out.push('\n');
+        }
+    }
+    out.push_str(code.as_str());
+    out.push('\n');
+    out
 }
 
 /// A parsed request. `Debug` deliberately omits room and body.
@@ -556,6 +667,55 @@ pub fn classify_send_error(err: &anyhow::Error) -> Code {
     Code::AxFailed
 }
 
+/// For a `CHAT_OPEN_FAILED` error, which branch it was (plan 090 CAP-1). The needles and
+/// their order are the ones in the `ChatOpenFailed` rule of [`classify_send_error`] (the
+/// first listed needle found wins); the error text is only searched, never kept. Call
+/// it only for an error that classified as `ChatOpenFailed`.
+const OPEN_WHY_RULES: &[(&str, OpenWhy)] = &[
+    ("did not become AX-visible", OpenWhy::NotAxVisible),
+    ("failed to select chat row", OpenWhy::RowSelectFailed),
+    (
+        "failed to verify selected chat row",
+        OpenWhy::RowVerifyFailed,
+    ),
+    (
+        "selected chat row could not be read back",
+        OpenWhy::RowVerifyFailed,
+    ),
+    ("selected chat row did not match", OpenWhy::RowVerifyFailed),
+    ("failed to open exact chat row", OpenWhy::RowOpenFailed),
+    (
+        "failed to confirm the exact selected chat row",
+        OpenWhy::RowVerifyFailed,
+    ),
+    ("double-click fallback failed", OpenWhy::DoubleClickFailed),
+    (
+        "could not bring KakaoTalk to the front",
+        OpenWhy::FrontFailed,
+    ),
+    ("KakaoTalk did not become frontmost", OpenWhy::NotFrontmost),
+];
+
+pub fn classify_open_why(err: &anyhow::Error) -> Option<OpenWhy> {
+    let text = format!("{err:#}");
+    OPEN_WHY_RULES
+        .iter()
+        .find(|(needle, _)| text.contains(needle))
+        .map(|(_, why)| *why)
+}
+
+/// [`classify_send_error`] plus the reason branch when the code is `CHAT_OPEN_FAILED`.
+/// The code is exactly what `classify_send_error` returns.
+pub fn classify_send_error_why(err: &anyhow::Error) -> (Code, Option<Why>) {
+    let code = classify_send_error(err);
+    let why = if code == Code::ChatOpenFailed {
+        classify_open_why(err).map(Why::Open)
+    } else {
+        None
+    };
+    (code, why)
+}
+
 /// Verify a request and, only if every check passes, run `send` (the sole AX contact).
 ///
 /// * `key`: reads the verification key (called only after the request parsed and
@@ -570,28 +730,47 @@ where
     G: FnOnce(&Request) -> anyhow::Result<()>,
     S: FnOnce(&Request) -> anyhow::Result<Delivery>,
 {
+    process_why(raw, now, ledger_dir, key, gate, send).0
+}
+
+/// [`process`] plus the reason branch (plan 090 CAP-1): `Some` only for
+/// `CHAT_OPEN_FAILED` and `SEND_UNCERTAIN`, `None` for every other code. The code is
+/// the one [`process`] returns.
+pub fn process_why<K, G, S>(
+    raw: &[u8],
+    now: i64,
+    ledger_dir: &Path,
+    key: K,
+    gate: G,
+    send: S,
+) -> (Code, Option<Why>)
+where
+    K: FnOnce() -> Result<Zeroizing<Vec<u8>>, Code>,
+    G: FnOnce(&Request) -> anyhow::Result<()>,
+    S: FnOnce(&Request) -> anyhow::Result<Delivery>,
+{
     let (req, sig) = match parse(raw) {
         Ok(v) => v,
-        Err(e) => return e.0,
+        Err(e) => return (e.0, None),
     };
     let key = match key() {
         Ok(k) => k,
-        Err(c) => return c,
+        Err(c) => return (c, None),
     };
     if let Err(e) = verify(&req, &sig, &key, now) {
-        return e.0;
+        return (e.0, None);
     }
     if let Err(e) = consume_request_id(ledger_dir, &req.id, req.iat, now) {
-        return e.0;
+        return (e.0, None);
     }
     if gate(&req).is_err() {
-        return Code::AllowlistDenied;
+        return (Code::AllowlistDenied, None);
     }
     let _ctx = ContextGuard::install(&req);
     match send(&req) {
-        Ok(Delivery::Verified) => Code::Sent,
-        Ok(Delivery::Uncertain) => Code::SendUncertain,
-        Err(e) => classify_send_error(&e),
+        Ok(Delivery::Verified) => (Code::Sent, None),
+        Ok(Delivery::Uncertain(why)) => (Code::SendUncertain, Some(Why::Uncertain(why))),
+        Err(e) => classify_send_error_why(&e),
     }
 }
 
@@ -871,7 +1050,7 @@ mod tests {
             dir.path(),
             || Ok(Zeroizing::new(KEY.to_vec())),
             |_| Ok(()),
-            |_| Ok(Delivery::Uncertain),
+            |_| Ok(Delivery::Uncertain(UncertainWhy::NoBubble)),
         );
         assert_eq!(code, Code::SendUncertain);
     }
@@ -1392,5 +1571,319 @@ mod tests {
         for ok in [Code::Sent, Code::ProbeOk, Code::AxTrusted] {
             assert_eq!(ok.exit_code(), 0);
         }
+    }
+
+    // --- plan 090 CAP-1: reason tokens -------------------------------------------------
+
+    /// The plan's table, written out by hand (needle, token) — the enums are checked
+    /// against it, not against themselves.
+    const PLAN_OPEN_TABLE: &[(&str, &str)] = &[
+        ("did not become AX-visible", "WHY_NOT_AX_VISIBLE"),
+        ("failed to select chat row", "WHY_ROW_SELECT_FAILED"),
+        (
+            "failed to verify selected chat row",
+            "WHY_ROW_VERIFY_FAILED",
+        ),
+        (
+            "selected chat row could not be read back",
+            "WHY_ROW_VERIFY_FAILED",
+        ),
+        ("selected chat row did not match", "WHY_ROW_VERIFY_FAILED"),
+        ("failed to open exact chat row", "WHY_ROW_OPEN_FAILED"),
+        (
+            "failed to confirm the exact selected chat row",
+            "WHY_ROW_VERIFY_FAILED",
+        ),
+        ("double-click fallback failed", "WHY_DOUBLE_CLICK_FAILED"),
+        ("could not bring KakaoTalk to the front", "WHY_FRONT_FAILED"),
+        ("KakaoTalk did not become frontmost", "WHY_NOT_FRONTMOST"),
+    ];
+    const PLAN_UNCERTAIN_TOKENS: [&str; 4] = [
+        "WHY_RETURN_FAILED",
+        "WHY_TABLE_READ_FAILED",
+        "WHY_WINDOW_AMBIGUOUS",
+        "WHY_NO_BUBBLE",
+    ];
+
+    #[test]
+    fn why_enums_are_exactly_the_plan_table() {
+        let mut from_enums: Vec<&str> = OpenWhy::ALL.iter().map(|w| w.token()).collect();
+        from_enums.extend(UncertainWhy::ALL.iter().map(|w| w.token()));
+        assert_eq!(from_enums.len(), 11, "the plan allows exactly 11 tokens");
+
+        let mut from_plan: Vec<&str> = PLAN_OPEN_TABLE.iter().map(|(_, t)| *t).collect();
+        from_plan.sort();
+        from_plan.dedup();
+        assert_eq!(from_plan.len(), 7, "seven open-failure tokens");
+        from_plan.extend(PLAN_UNCERTAIN_TOKENS);
+
+        let mut a = from_enums.clone();
+        let mut b = from_plan.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+
+        let mut seen = std::collections::HashSet::new();
+        for t in &from_enums {
+            assert!(t.starts_with("WHY_") && t.len() <= 40, "{t}");
+            assert!(
+                t.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
+                "{t}"
+            );
+            assert!(seen.insert(*t), "duplicate token {t}");
+            // Never collides with a result code, so the code line stays unambiguous.
+            assert!(!ALL_CODES.iter().any(|c| c.as_str() == *t));
+        }
+    }
+
+    const ALL_CODES: &[Code] = &[
+        Code::Sent,
+        Code::ProbeOk,
+        Code::AxTrusted,
+        Code::ReqMalformed,
+        Code::PlatformUnsupported,
+        Code::SigMissing,
+        Code::SigMismatch,
+        Code::SigExpired,
+        Code::SigNotYetValid,
+        Code::SigReplay,
+        Code::KeyNotFound,
+        Code::KeyAccessDenied,
+        Code::KeyUnavailable,
+        Code::LedgerError,
+        Code::NoVerifiedRequest,
+        Code::RequestMismatch,
+        Code::PhotoUnsupported,
+        Code::AllowlistDenied,
+        Code::SendUncertain,
+        Code::ChatNotFound,
+        Code::ChatAmbiguous,
+        Code::KakaoNotRunning,
+        Code::AxNotTrusted,
+        Code::AxFailed,
+        Code::KakaoIdentityRejected,
+        Code::MainWindowMinimized,
+        Code::MainWindowMissing,
+        Code::ChatListMissing,
+        Code::AxSnapshotBudget,
+        Code::ChatOpenFailed,
+        Code::ComposerNotReady,
+        Code::ComposerUnreadable,
+        Code::ComposerHasDraft,
+        Code::FocusFailed,
+        Code::ComposerWriteFailed,
+        Code::ComposerVerifyFailed,
+    ];
+
+    #[test]
+    fn every_open_needle_maps_to_its_token_without_the_room_name() {
+        for (needle, token) in PLAN_OPEN_TABLE {
+            // The text embeds a room name the way the upstream messages do.
+            let err = anyhow::anyhow!("'{CANARY_ROOM}': {needle} (AXError -25204)");
+            let (code, why) = classify_send_error_why(&err);
+            assert_eq!(code, Code::ChatOpenFailed, "{needle}");
+            assert_eq!(code, classify_send_error(&err), "code must not change");
+            assert_eq!(why.map(|w| w.token()), Some(*token), "{needle}");
+            let out = render_result(code, why);
+            assert_eq!(out, format!("{token}\nCHAT_OPEN_FAILED\n"), "{needle}");
+            assert!(!out.contains("canary") && !out.contains("AXError"));
+        }
+    }
+
+    #[test]
+    fn first_listed_open_needle_wins_when_several_match() {
+        // Order of the `ChatOpenFailed` needle list in `classify_send_error`.
+        let err = anyhow::anyhow!("failed to open exact chat row; also failed to select chat row");
+        assert_eq!(
+            classify_send_error_why(&err).1,
+            Some(Why::Open(OpenWhy::RowSelectFailed))
+        );
+        let err = anyhow::anyhow!("KakaoTalk did not become frontmost; did not become AX-visible");
+        assert_eq!(
+            classify_send_error_why(&err).1,
+            Some(Why::Open(OpenWhy::NotAxVisible))
+        );
+        let err = anyhow::anyhow!(
+            "double-click fallback failed; failed to confirm the exact selected chat row"
+        );
+        assert_eq!(
+            classify_send_error_why(&err).1,
+            Some(Why::Open(OpenWhy::RowVerifyFailed))
+        );
+    }
+
+    #[test]
+    fn open_why_table_needles_all_classify_as_chat_open_failed() {
+        // Drift guard: a needle here that `classify_send_error` no longer files under
+        // `ChatOpenFailed` would silently stop producing a token.
+        for (needle, _) in PLAN_OPEN_TABLE {
+            assert_eq!(
+                classify_send_error(&anyhow::anyhow!(needle.to_string())),
+                Code::ChatOpenFailed,
+                "{needle}"
+            );
+        }
+        assert_eq!(OPEN_WHY_RULES.len(), PLAN_OPEN_TABLE.len());
+        for ((n1, w1), (n2, t2)) in OPEN_WHY_RULES.iter().zip(PLAN_OPEN_TABLE) {
+            assert_eq!(n1, n2, "needle order must follow the classify rule list");
+            assert_eq!(w1.token(), *t2);
+        }
+    }
+
+    #[test]
+    fn other_error_codes_get_no_reason_and_keep_their_code() {
+        let texts = [
+            "KakaoTalk is not running",
+            "chat 'x' not found in visible/loaded chat list",
+            "exact chat window 'x' did not open with a readable composer in time",
+            "could not set the exact target composer: AXError",
+            "some unclassified failure mentioning the room",
+        ];
+        for text in texts {
+            let err = anyhow::anyhow!(text.to_string());
+            let (code, why) = classify_send_error_why(&err);
+            assert_eq!(code, classify_send_error(&err), "{text}");
+            assert_eq!(why, None, "{text}");
+            assert_eq!(render_result(code, why), format!("{}\n", code.as_str()));
+        }
+        let signed_err = anyhow::Error::new(SignedError(Code::NoVerifiedRequest));
+        assert_eq!(
+            classify_send_error_why(&signed_err),
+            (Code::NoVerifiedRequest, None)
+        );
+        // A ChatOpenFailed with no recognizable needle cannot happen via the rules, but
+        // an unknown text never invents a token.
+        assert_eq!(classify_open_why(&anyhow::anyhow!("something else")), None);
+    }
+
+    #[test]
+    fn uncertain_delivery_carries_its_reason_before_the_code_line() {
+        for why in UncertainWhy::ALL {
+            let dir = tmp();
+            let (code, got) = process_why(
+                &signed(&request(NOW)),
+                NOW,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| Ok(()),
+                |_| Ok(Delivery::Uncertain(why)),
+            );
+            assert_eq!(code, Code::SendUncertain);
+            assert_eq!(code.exit_code(), 40);
+            assert_eq!(got, Some(Why::Uncertain(why)));
+            let out = render_result(code, got);
+            assert_eq!(out, format!("{}\nSEND_UNCERTAIN\n", why.token()));
+            assert_eq!(out.lines().last(), Some("SEND_UNCERTAIN"));
+
+            // `process` (the old entry point) still returns the same code.
+            let dir = tmp();
+            let plain = process(
+                &signed(&request(NOW)),
+                NOW,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| Ok(()),
+                |_| Ok(Delivery::Uncertain(why)),
+            );
+            assert_eq!(plain, Code::SendUncertain);
+        }
+    }
+
+    #[test]
+    fn open_failure_through_process_prints_reason_then_code_with_unchanged_exit() {
+        let dir = tmp();
+        let (code, why) = process_why(
+            &signed(&request(NOW)),
+            NOW,
+            dir.path(),
+            || Ok(Zeroizing::new(KEY.to_vec())),
+            |_| Ok(()),
+            |r| Err(anyhow::anyhow!("'{}': failed to select chat row", r.room)),
+        );
+        assert_eq!(code, Code::ChatOpenFailed);
+        assert_eq!(code.exit_code(), 51);
+        let out = render_result(code, why);
+        assert_eq!(out, "WHY_ROW_SELECT_FAILED\nCHAT_OPEN_FAILED\n");
+        assert!(!out.contains("canary"));
+    }
+
+    #[test]
+    fn reason_line_appears_only_before_its_own_result_code() {
+        let whys: Vec<Why> = OpenWhy::ALL
+            .iter()
+            .map(|w| Why::Open(*w))
+            .chain(UncertainWhy::ALL.iter().map(|w| Why::Uncertain(*w)))
+            .collect();
+        for code in ALL_CODES.iter().copied() {
+            // No reason: the code line alone, exactly as before this change.
+            assert_eq!(render_result(code, None), format!("{}\n", code.as_str()));
+            for why in &whys {
+                let out = render_result(code, Some(*why));
+                if why.code() == code {
+                    assert!(code == Code::ChatOpenFailed || code == Code::SendUncertain);
+                    assert_eq!(out.lines().count(), 2);
+                    assert_eq!(out.lines().next(), Some(why.token()));
+                } else {
+                    assert_eq!(out, format!("{}\n", code.as_str()), "{code:?} {why:?}");
+                }
+                assert_eq!(out.lines().last(), Some(code.as_str()));
+            }
+        }
+        // Only these two codes can carry a reason.
+        for why in &whys {
+            assert!(matches!(
+                why.code(),
+                Code::ChatOpenFailed | Code::SendUncertain
+            ));
+        }
+    }
+
+    #[test]
+    fn pre_rejections_and_sent_print_the_code_line_alone() {
+        let r = request(NOW);
+        let cases: Vec<(Vec<u8>, i64, Code)> = vec![
+            (wire(&r, None), NOW, Code::SigMissing),
+            (signed(&r), NOW + TTL_SECS + 1, Code::SigExpired),
+            (signed(&r), NOW - FUTURE_SKEW_SECS - 1, Code::SigNotYetValid),
+            (
+                wire(&r, Some(&sign(&r, &[9u8; 32]))),
+                NOW,
+                Code::SigMismatch,
+            ),
+        ];
+        for (raw, now, expect) in cases {
+            let dir = tmp();
+            let c = Counters::default();
+            let (code, why) = process_why(
+                &raw,
+                now,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| {
+                    c.gate.set(c.gate.get() + 1);
+                    Ok(())
+                },
+                |_| {
+                    c.send.set(c.send.get() + 1);
+                    Ok(Delivery::Verified)
+                },
+            );
+            assert_eq!(code, expect);
+            assert_eq!(why, None);
+            assert_eq!(render_result(code, why), format!("{}\n", expect.as_str()));
+            assert_eq!((c.gate.get(), c.send.get()), (0, 0));
+        }
+        let dir = tmp();
+        let (code, why) = process_why(
+            &signed(&request(NOW)),
+            NOW,
+            dir.path(),
+            || Ok(Zeroizing::new(KEY.to_vec())),
+            |_| Ok(()),
+            |_| Ok(Delivery::Verified),
+        );
+        assert_eq!((code, why), (Code::Sent, None));
+        assert_eq!(render_result(code, why), "SENT\n");
     }
 }
