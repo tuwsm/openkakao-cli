@@ -407,9 +407,13 @@ mod imp {
     const RETURN_KEYCODE: u16 = 36;
     // Scoped delivery verification: a single already-open window's bubbles
     // normally show the sent text on the first poll (unlike the old app-wide
-    // scan). The wait was 3 s; a send whose bubble was only slow to appear was
-    // classified uncertain although it had arrived, so it is 10 s (plan 090
-    // CAP-2). An unseen bubble is still `Uncertain`, never a guess at `Verified`.
+    // scan). The wait was 3 s and is now 10 s as an experiment (plan 090 CAP-2):
+    // the cause of the uncertain outcomes is not established, and a slow bubble
+    // is only one hypothesis. Whether the longer wait helps is judged from real
+    // use, by whether `WHY_NO_BUBBLE` still appears. An unseen bubble is still
+    // `Uncertain`, never a guess at `Verified`. This constant also bounds the photo
+    // send and the unsigned text send (`send_via_ax_classified`'s other callers),
+    // not only the signed text path.
     const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
     const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(200);
     const COMPOSER_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);

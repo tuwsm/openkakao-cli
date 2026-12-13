@@ -667,10 +667,18 @@ pub fn classify_send_error(err: &anyhow::Error) -> Code {
     Code::AxFailed
 }
 
-/// For a `CHAT_OPEN_FAILED` error, which branch it was (plan 090 CAP-1). The needles and
-/// their order are the ones in the `ChatOpenFailed` rule of [`classify_send_error`] (the
-/// first listed needle found wins); the error text is only searched, never kept. Call
-/// it only for an error that classified as `ChatOpenFailed`.
+/// For a `CHAT_OPEN_FAILED` error, which branch it was (plan 090 CAP-1). The needles are
+/// the ones in the `ChatOpenFailed` rule of [`classify_send_error`]; the first listed
+/// needle found wins; the error text is only searched, never kept. Call it only for an
+/// error that classified as `ChatOpenFailed`.
+///
+/// Order: an inner cause comes before the phrase that wraps it. The two fronting
+/// phrases are raised only inside `double_click_verified_row`, whose caller wraps them
+/// as `...double-click fallback failed: {error}` — so they are listed **before**
+/// "double-click fallback failed", or they could never be told apart from a plain
+/// double-click failure (review of PR #1, reviewer disposition by the main session).
+/// This differs from the order inside `classify_send_error` on purpose: the needle
+/// set is the same, and only the reason token reads this order (the code does not).
 const OPEN_WHY_RULES: &[(&str, OpenWhy)] = &[
     ("did not become AX-visible", OpenWhy::NotAxVisible),
     ("failed to select chat row", OpenWhy::RowSelectFailed),
@@ -688,12 +696,12 @@ const OPEN_WHY_RULES: &[(&str, OpenWhy)] = &[
         "failed to confirm the exact selected chat row",
         OpenWhy::RowVerifyFailed,
     ),
-    ("double-click fallback failed", OpenWhy::DoubleClickFailed),
     (
         "could not bring KakaoTalk to the front",
         OpenWhy::FrontFailed,
     ),
     ("KakaoTalk did not become frontmost", OpenWhy::NotFrontmost),
+    ("double-click fallback failed", OpenWhy::DoubleClickFailed),
 ];
 
 pub fn classify_open_why(err: &anyhow::Error) -> Option<OpenWhy> {
@@ -1691,9 +1699,61 @@ mod tests {
         }
     }
 
+    /// The outer phrase `open_chat_row` (ax_send.rs, macOS-only so not importable here)
+    /// wraps around whatever `double_click_verified_row` returns — copied by hand.
+    const DOUBLE_CLICK_WRAP: &str = "the exact selected KakaoTalk chat row exposes no element-scoped open action, and the hit-tested double-click fallback failed: ";
+
+    #[test]
+    fn fronting_causes_inside_the_double_click_wrap_get_their_own_token() {
+        // The real shape: wrapper + inner cause. The inner fronting phrases are raised
+        // only inside `double_click_verified_row`, so they only ever arrive wrapped.
+        let cases = [
+            (
+                "could not bring KakaoTalk to the front: AXError -25204",
+                "WHY_FRONT_FAILED",
+            ),
+            ("KakaoTalk did not become frontmost", "WHY_NOT_FRONTMOST"),
+        ];
+        for (inner, token) in cases {
+            let err = anyhow::anyhow!("{DOUBLE_CLICK_WRAP}{inner}");
+            let (code, why) = classify_send_error_why(&err);
+            assert_eq!(code, Code::ChatOpenFailed, "{inner}");
+            assert_eq!(why.map(|w| w.token()), Some(token), "{inner}");
+            assert_eq!(
+                render_result(code, why),
+                format!("{token}\nCHAT_OPEN_FAILED\n"),
+                "{inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_click_failures_that_are_not_fronting_stay_double_click() {
+        // Every other message `double_click_verified_row` can return (ax_send.rs):
+        // the row-reachability check and the mouse-event creation.
+        let inners = [
+            "chat row is off-screen or covered at its center; scroll it into view and retry",
+            "chat row has no readable frame",
+            "chat row has an empty frame",
+            "failed to create CGEventSource",
+            "failed to create mouse CGEvent",
+        ];
+        for inner in inners {
+            let err = anyhow::anyhow!("{DOUBLE_CLICK_WRAP}{inner}");
+            let (code, why) = classify_send_error_why(&err);
+            assert_eq!(code, Code::ChatOpenFailed, "{inner}");
+            assert_eq!(
+                why.map(|w| w.token()),
+                Some("WHY_DOUBLE_CLICK_FAILED"),
+                "{inner}"
+            );
+        }
+    }
+
     #[test]
     fn first_listed_open_needle_wins_when_several_match() {
-        // Order of the `ChatOpenFailed` needle list in `classify_send_error`.
+        // Order of `OPEN_WHY_RULES`: the `classify_send_error` needles, except that the
+        // two fronting phrases (inner causes) come before the double-click wrapper.
         let err = anyhow::anyhow!("failed to open exact chat row; also failed to select chat row");
         assert_eq!(
             classify_send_error_why(&err).1,
@@ -1711,6 +1771,12 @@ mod tests {
             classify_send_error_why(&err).1,
             Some(Why::Open(OpenWhy::RowVerifyFailed))
         );
+        // Inner cause before the wrapper that names it.
+        let err = anyhow::anyhow!("double-click fallback failed: KakaoTalk did not become frontmost");
+        assert_eq!(
+            classify_send_error_why(&err).1,
+            Some(Why::Open(OpenWhy::NotFrontmost))
+        );
     }
 
     #[test]
@@ -1724,11 +1790,27 @@ mod tests {
                 "{needle}"
             );
         }
+        // Same needle set and same token per needle as the plan table. Order is not
+        // compared 1:1 any more — see the next test for the one ordering rule.
         assert_eq!(OPEN_WHY_RULES.len(), PLAN_OPEN_TABLE.len());
-        for ((n1, w1), (n2, t2)) in OPEN_WHY_RULES.iter().zip(PLAN_OPEN_TABLE) {
-            assert_eq!(n1, n2, "needle order must follow the classify rule list");
-            assert_eq!(w1.token(), *t2);
+        for (needle, token) in PLAN_OPEN_TABLE {
+            let hits: Vec<_> = OPEN_WHY_RULES.iter().filter(|(n, _)| n == needle).collect();
+            assert_eq!(hits.len(), 1, "{needle} must be listed exactly once");
+            assert_eq!(hits[0].1.token(), *token, "{needle}");
         }
+    }
+
+    #[test]
+    fn inner_causes_are_listed_before_the_phrase_that_wraps_them() {
+        let pos = |needle: &str| {
+            OPEN_WHY_RULES
+                .iter()
+                .position(|(n, _)| *n == needle)
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        let wrap = pos("double-click fallback failed");
+        assert!(pos("could not bring KakaoTalk to the front") < wrap);
+        assert!(pos("KakaoTalk did not become frontmost") < wrap);
     }
 
     #[test]
