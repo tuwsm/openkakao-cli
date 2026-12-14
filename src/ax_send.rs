@@ -39,7 +39,12 @@ pub(crate) enum ChatMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AxDeliveryOutcome {
     Verified,
-    Uncertain { reason: String },
+    /// `reason` is free text (it can embed the room name) and is for local callers
+    /// only; `why` is the closed branch the signed sender may print as a token.
+    Uncertain {
+        reason: String,
+        why: openkakao_cli::signed_request::UncertainWhy,
+    },
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -305,6 +310,7 @@ mod match_tests {
         let reason = "photo may have been sent but no bubble appeared";
         let error = outcome_to_result(AxDeliveryOutcome::Uncertain {
             reason: reason.to_string(),
+            why: openkakao_cli::signed_request::UncertainWhy::NoBubble,
         })
         .unwrap_err();
         assert_eq!(error.to_string(), reason);
@@ -399,10 +405,16 @@ mod imp {
     const KAKAOTALK_BUNDLE_ID: &str = "com.kakao.KakaoTalkMac";
     const KAKAOTALK_TEAM_ID: &str = "L75WVXX68A";
     const RETURN_KEYCODE: u16 = 36;
-    // Scoped delivery verification: a single already-open window's bubbles show
-    // the sent text near-instantly, so this can be short (unlike the old
-    // app-wide scan). Normally succeeds on the first poll.
-    const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+    // Scoped delivery verification: a single already-open window's bubbles
+    // normally show the sent text on the first poll (unlike the old app-wide
+    // scan). The wait was 3 s and is now 10 s as an experiment (plan 090 CAP-2):
+    // the cause of the uncertain outcomes is not established, and a slow bubble
+    // is only one hypothesis. Whether the longer wait helps is judged from real
+    // use, by whether `WHY_NO_BUBBLE` still appears. An unseen bubble is still
+    // `Uncertain`, never a guess at `Verified`. This constant also bounds the photo
+    // send and the unsigned text send (`send_via_ax_classified`'s other callers),
+    // not only the signed text path.
+    const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
     const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(200);
     const COMPOSER_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
     const COMPOSER_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -2054,6 +2066,7 @@ end run
                                 reason: format!(
                                     "photo may have been sent but AX verification failed: {error:#}; commit action result: {commit_error:?}"
                                 ),
+                                why: openkakao_cli::signed_request::UncertainWhy::TableReadFailed,
                             });
                         }
                     };
@@ -2071,6 +2084,7 @@ end run
                         reason: format!(
                             "photo may have been sent but target-window verification became ambiguous: {error:#}; commit action result: {commit_error:?}"
                         ),
+                        why: openkakao_cli::signed_request::UncertainWhy::WindowAmbiguous,
                     });
                 }
             }
@@ -2080,6 +2094,7 @@ end run
                         "photo may have been sent but no additional outgoing photo bubble appeared in '{chat_display_name}' within {}s — inspect KakaoTalk before retrying; commit action result: {commit_error:?}",
                         VERIFY_TIMEOUT.as_secs(),
                     ),
+                    why: openkakao_cli::signed_request::UncertainWhy::NoBubble,
                 });
             }
             sleep(VERIFY_POLL_INTERVAL);
@@ -2210,6 +2225,7 @@ end run
                 reason: format!(
                     "Return delivery failed after commit began: {error:#}; inspect KakaoTalk before retrying"
                 ),
+                why: openkakao_cli::signed_request::UncertainWhy::ReturnFailed,
             });
         }
 
@@ -2227,6 +2243,7 @@ end run
                                 reason: format!(
                                     "sent the message but bounded AX verification failed: {error:#}"
                                 ),
+                                why: openkakao_cli::signed_request::UncertainWhy::TableReadFailed,
                             });
                         }
                     };
@@ -2245,6 +2262,7 @@ end run
                         reason: format!(
                             "sent the message but target-window verification became ambiguous: {error:#}"
                         ),
+                        why: openkakao_cli::signed_request::UncertainWhy::WindowAmbiguous,
                     });
                 }
             }
@@ -2254,6 +2272,7 @@ end run
                         "sent the message but no additional exact-text bubble appeared in the '{chat_display_name}' chat window within {}s — check KakaoTalk before retrying to avoid duplicates",
                         VERIFY_TIMEOUT.as_secs()
                     ),
+                    why: openkakao_cli::signed_request::UncertainWhy::NoBubble,
                 });
             }
             sleep(VERIFY_POLL_INTERVAL);
@@ -2349,6 +2368,16 @@ end run
         }
 
         #[test]
+        fn verify_wait_is_ten_seconds_and_the_other_waits_are_unchanged() {
+            // plan 090 CAP-2: only the bubble-verify wait grew (3 s -> 10 s).
+            assert_eq!(VERIFY_TIMEOUT, Duration::from_secs(10));
+            assert_eq!(OPEN_CHAT_TIMEOUT, Duration::from_secs(5));
+            assert_eq!(COMPOSER_VERIFY_TIMEOUT, Duration::from_secs(1));
+            assert_eq!(VERIFY_POLL_INTERVAL, Duration::from_millis(200));
+            assert_eq!(COMPOSER_VERIFY_POLL_INTERVAL, Duration::from_millis(50));
+        }
+
+        #[test]
         fn return_keycode_matches_macos_carbon_constant() {
             // kVK_Return from Carbon HIToolbox/Events.h — used throughout macOS
             // AX/CGEvent automation tools (also what kakaocli's AXHelpers uses).
@@ -2432,7 +2461,7 @@ pub use stub::{
 fn outcome_to_result(outcome: AxDeliveryOutcome) -> anyhow::Result<()> {
     match outcome {
         AxDeliveryOutcome::Verified => Ok(()),
-        AxDeliveryOutcome::Uncertain { reason } => Err(anyhow::anyhow!(reason)),
+        AxDeliveryOutcome::Uncertain { reason, .. } => Err(anyhow::anyhow!(reason)),
     }
 }
 

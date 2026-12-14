@@ -1,7 +1,9 @@
 //! `signed-send`: the only send entry point of the msgcap fork.
 //!
 //! Reads one signed request from stdin (never argv), verifies it before any AX
-//! contact, and prints a single result code line (no room, body or error text).
+//! contact, and prints the result code as the last line (no room, body or error text).
+//! Only for `CHAT_OPEN_FAILED` and `SEND_UNCERTAIN` a closed `WHY_<name>` token line
+//! comes right before it (plan 090 CAP-1); every other code prints the code line alone.
 //!
 //! Also two read-only diagnostics used to prove the AX origin of a launchd-started
 //! process (`ax-trust`) and that the AX path reaches a chat (`ax-probe`); both print
@@ -9,7 +11,7 @@
 
 use std::io::Read;
 
-use openkakao_cli::signed_request::{self, Code, Delivery};
+use openkakao_cli::signed_request::{self, Code, Delivery, Why};
 
 use crate::ax_send::{self, AxDeliveryOutcome};
 
@@ -20,12 +22,12 @@ pub fn run<G>(gate: G) -> i32
 where
     G: FnOnce(&str) -> anyhow::Result<()>,
 {
-    let code = run_inner(gate);
-    println!("{}", code.as_str());
+    let (code, why) = run_inner(gate);
+    print!("{}", signed_request::render_result(code, why));
     code.exit_code()
 }
 
-fn run_inner<G>(gate: G) -> Code
+fn run_inner<G>(gate: G) -> (Code, Option<Why>)
 where
     G: FnOnce(&str) -> anyhow::Result<()>,
 {
@@ -35,16 +37,16 @@ where
         .read_to_end(&mut raw)
         .is_err()
     {
-        return Code::ReqMalformed;
+        return (Code::ReqMalformed, None);
     }
     let Some(home) = dirs::home_dir() else {
-        return Code::LedgerError;
+        return (Code::LedgerError, None);
     };
     let ledger = home
         .join(".config")
         .join("openkakao")
         .join("signed-requests");
-    signed_request::process(
+    signed_request::process_why(
         &raw,
         signed_request::now_unix(),
         &ledger,
@@ -52,7 +54,7 @@ where
         |req| gate(&req.room),
         |req| match ax_send::send_via_ax_classified(&req.room, &req.body)? {
             AxDeliveryOutcome::Verified => Ok(Delivery::Verified),
-            AxDeliveryOutcome::Uncertain { .. } => Ok(Delivery::Uncertain),
+            AxDeliveryOutcome::Uncertain { why, .. } => Ok(Delivery::Uncertain(why)),
         },
     )
 }
