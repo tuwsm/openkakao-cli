@@ -1,9 +1,10 @@
 //! `signed-send`: the only send entry point of the msgcap fork.
 //!
 //! Reads one signed request from stdin (never argv), verifies it before any AX
-//! contact, and prints the result code as the last line (no room, body or error text).
+//! contact, and prints the result code as the last line. Only a verified read-only
+//! preview emits a JSON line with recent bubbles before PREVIEW_OK.
 //! Only for `CHAT_OPEN_FAILED` and `SEND_UNCERTAIN` a closed `WHY_<name>` token line
-//! comes right before it (plan 090 CAP-1); every other code prints the code line alone.
+//! comes right before it (plan 090 CAP-1).
 //!
 //! Also two read-only diagnostics used to prove the AX origin of a launchd-started
 //! process (`ax-trust`) and that the AX path reaches a chat (`ax-probe`); both print
@@ -46,12 +47,17 @@ where
         .join(".config")
         .join("openkakao")
         .join("signed-requests");
-    signed_request::process_why(
+    signed_request::process_actions(
         &raw,
         signed_request::now_unix(),
         &ledger,
         signed_request::read_hmac_key,
         |req| gate(&req.room),
+        |req| {
+            let json = ax_send::preview_via_ax(&req.room, &req.id)?;
+            println!("{json}");
+            Ok(())
+        },
         |req| match ax_send::send_via_ax_classified(&req.room, &req.body)? {
             AxDeliveryOutcome::Verified => Ok(Delivery::Verified),
             AxDeliveryOutcome::Uncertain { why, .. } => Ok(Delivery::Uncertain(why)),
