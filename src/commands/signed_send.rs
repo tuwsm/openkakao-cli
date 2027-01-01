@@ -2,7 +2,7 @@
 //!
 //! Reads one signed request from stdin (never argv), verifies it before any AX
 //! contact, and prints the result code as the last line. Only a verified read-only
-//! preview emits a JSON line with recent bubbles before PREVIEW_OK.
+//! read emits a JSON line with candidates or recent bubbles before PREVIEW_OK.
 //! Only for `CHAT_OPEN_FAILED` and `SEND_UNCERTAIN` a closed `WHY_<name>` token line
 //! comes right before it (plan 090 CAP-1).
 //!
@@ -54,7 +54,7 @@ where
         signed_request::read_hmac_key,
         |req| gate(&req.room),
         |req| {
-            let json = ax_send::preview_via_ax(&req.room, &req.id, req.group_preview())?;
+            let json = ax_send::preview_via_ax(&req.room, &req.id, req.group_list())?;
             println!("{json}");
             Ok(())
         },

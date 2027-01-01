@@ -1876,88 +1876,38 @@ end run
             })
     }
 
-    fn short_reply(text: &str) -> bool {
-        text.chars().filter(|c| !c.is_whitespace()).take(4).count() < 4
-    }
-
-    // A notification title may be the sender's private chat. Only a unique
-    // list preview can supply a name, and open_chat_row rechecks uniqueness.
-    fn group_candidate(rows: &[ChatListRow], hashes: &[String]) -> Result<(String, String)> {
-        use openkakao_cli::signed_request::{screen_hash, Code, SignedError};
-        let mut hits = rows.iter().filter_map(|row| {
-            let digest = screen_hash("in", &row.preview);
-            hashes
-                .chunks_exact(4)
-                .any(|h| h[1..].contains(&digest))
-                .then_some((row, digest))
-        });
-        let (row, digest) = hits.next().ok_or(SignedError(Code::ChatNotFound))?;
-        let name = &row.name;
-        if hits.next().is_some() || rows.iter().filter(|r| r.name == *name).count() != 1 {
-            return Err(SignedError(Code::ChatAmbiguous).into());
-        }
-        let sender = screen_hash("sender", name);
-        if name.trim().is_empty()
-            || name.len() > 512
-            || hashes.chunks_exact(4).any(|h| sender == h[0])
-        {
-            return Err(SignedError(Code::ChatNotFound).into());
-        }
-        // Avoid opening a private chat on a weak match that the screen
-        // could never corroborate, even if the row is unique.
-        if short_reply(&row.preview) && hashes.chunks_exact(4).all(|h| h[1] == digest) {
-            return Err(SignedError(Code::ChatHistoryMissing).into());
-        }
-        Ok((name.clone(), digest))
-    }
-
-    fn group_screen_matches(rows: &[(&str, &str)], digest: &str, hashes: &[String]) -> bool {
+    // Return a notification index, never the chat-list preview text.
+    fn candidates_json(id: &str, rows: &[ChatListRow], hashes: &[String]) -> String {
         use openkakao_cli::signed_request::screen_hash;
-        let incoming: Vec<_> = rows.iter()
-            .filter(|(direction, _)| *direction == "in")
-            .map(|(_, text)| (screen_hash("in", text), short_reply(text)))
-            .filter(|(hash, _)| hashes.chunks_exact(4).any(|h| h[1] == *hash))
+        let candidates: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.name.trim().is_empty())
+            .map(|row| {
+                let digest = screen_hash("in", &row.preview);
+                let matched = hashes.chunks_exact(3).position(|h| h.contains(&digest));
+                (&row.name, matched)
+            })
             .collect();
-        // A short unlabelled reply alone is weak evidence. Another distinct
-        // incoming match or a sender-prefixed list preview corroborates it.
-        incoming.iter().any(|(hash, short)| {
-            let labelled = hashes
-                .chunks_exact(4)
-                .any(|h| h[1] == *hash && h[2..].iter().any(|d| d == digest));
-            let another = incoming.iter().any(|(other, _)| other != hash);
-            labelled || (hash == digest && (!short || another))
-        })
+        serde_json::json!({"id": id, "candidates": candidates}).to_string()
     }
 
-    fn preview_json(
-        id: &str,
-        messages: &[AxMessage],
-        group: Option<(&str, &str, &[String])>,
-    ) -> Result<String> {
+    fn preview_json(id: &str, messages: &[AxMessage]) -> Result<String> {
         use openkakao_cli::signed_request::{Code, SignedError};
         let rows: Vec<_> = screen_rows(messages).collect();
         if rows.is_empty() {
             return Err(SignedError(Code::ChatHistoryMissing).into());
         }
         let rows = &rows[rows.len().saturating_sub(5)..];
-        let mut doc = serde_json::json!({"id": id, "rows": rows});
-        if let Some((name, digest, hashes)) = group {
-            if !group_screen_matches(rows, digest, hashes) {
-                return Err(SignedError(Code::ChatHistoryMismatch).into());
-            }
-            doc["room"] = name.into();
-        }
-        Ok(doc.to_string())
+        Ok(serde_json::json!({"id": id, "rows": rows}).to_string())
     }
 
-    pub fn preview_via_ax(chat: &str, id: &str, group: Option<&[String]>) -> Result<String> {
-        if let Some(hashes) = group {
-            let (name, digest) = group_candidate(&scrape_chat_list()?, hashes)?;
-            let messages = read_via_ax(&name, usize::MAX)?;
-            return preview_json(id, &messages, Some((&name, &digest, hashes)));
+    pub fn preview_via_ax(chat: &str, id: &str, list: Option<&[String]>) -> Result<String> {
+        if let Some(hashes) = list {
+            let rows = chat_list_snapshot(false)?;
+            return Ok(candidates_json(id, &rows, hashes));
         }
         let messages = read_via_ax(chat, usize::MAX)?;
-        preview_json(id, &messages, None)
+        preview_json(id, &messages)
     }
 
     fn observations(messages: Vec<AxMessage>) -> Vec<super::DeliveryObservation> {
@@ -2430,11 +2380,19 @@ end run
     /// row instead of selecting it — so nothing is opened and no unread state
     /// changes. Rows with no readable name are skipped.
     pub fn scrape_chat_list() -> Result<Vec<ChatListRow>> {
+        chat_list_snapshot(true)
+    }
+
+    fn chat_list_snapshot(switch_tab: bool) -> Result<Vec<ChatListRow>> {
         let pid = find_kakaotalk_pid()?;
         ensure_ax_permission()?;
         let app = bounded_application(pid)?;
         let main_window = find_main_window(&app)?;
-        let snap = ensure_chatrooms_tab(&main_window)?;
+        let snap = if switch_tab {
+            ensure_chatrooms_tab(&main_window)?
+        } else {
+            snapshot(&main_window)?
+        };
         let table = snap
             .find_first("AXTable")
             .ok_or_else(|| anyhow!("could not find chat list table in KakaoTalk's AX tree"))?;
@@ -2489,8 +2447,8 @@ end run
         use super::*;
 
         #[test]
-        fn group_lookup_needs_unique_preview_and_unique_non_sender_name() {
-            use openkakao_cli::signed_request::{classify_send_error, screen_hash, Code};
+        fn candidates_keep_duplicates_and_never_return_list_bodies() {
+            use openkakao_cli::signed_request::screen_hash;
             let row = |name: &str, text: &str| ChatListRow {
                 name: name.into(),
                 preview: text.into(),
@@ -2498,60 +2456,31 @@ end run
                 timestamp: String::new(),
             };
             let hashes = [
-                screen_hash("sender", "fixture"),
                 screen_hash("in", "ok"),
                 screen_hash("in", "fixture: ok"),
                 screen_hash("in", "fixture : ok"),
-                screen_hash("sender", "fixture2"),
                 screen_hash("in", "earlier"),
                 screen_hash("in", "fixture2: earlier"),
                 screen_hash("in", "fixture2 : earlier"),
             ];
-            let weak = group_candidate(&[row("group", "ok")], &hashes[..4]).unwrap_err();
-            assert_eq!(classify_send_error(&weak), Code::ChatHistoryMissing);
-            let good = row("group", "fixture: ok");
-            assert_eq!(
-                group_candidate(std::slice::from_ref(&good), &hashes).unwrap(),
-                ("group".to_string(), hashes[2].clone())
-            );
-            for (rows, code) in [
-                (
-                    vec![good.clone(), row("group", "unrelated")],
-                    Code::ChatAmbiguous,
-                ),
-                (vec![good, row("other", "earlier")], Code::ChatAmbiguous),
-                (vec![row("fixture", "fixture: ok")], Code::ChatNotFound),
-                (vec![row("other", "earlier plus")], Code::ChatNotFound),
-            ] {
-                let error = group_candidate(&rows, &hashes).unwrap_err();
-                assert_eq!(classify_send_error(&error), code);
-            }
-            let (_, digest) = group_candidate(&[row("group", "earlier")], &hashes).unwrap();
-            assert!(group_screen_matches(
-                &[("in", "earlier"), ("out", "new")],
-                &digest,
-                &hashes
-            ));
-            let bubble = |text: &str, incoming| AxMessage {
-                time: None,
-                text: text.into(),
-                incoming,
-                outgoing: !incoming,
-            };
-            let group = Some(("group", hashes[1].as_str(), hashes.as_slice()));
-            let latest = bubble("ok", true);
-            let previous = bubble("earlier", true);
-            assert!(group_screen_matches(&[("in", "ok")], &hashes[3], &hashes));
-            for rows in [
-                vec![latest.clone()],
-                vec![latest.clone(), latest.clone()],
-                vec![previous.clone(), bubble("ok", false)],
-            ] {
-                assert!(preview_json("id", &rows, group).is_err());
-            }
-            let json = preview_json("id", &[previous, latest], group).unwrap();
+            let rows = [
+                row("same", "fixture: ok"),
+                row("same", "private-unmatched"),
+                row("unique", "earlier"),
+                row("other", "ok"),
+            ];
+            let json = candidates_json("id", &rows, &hashes);
+            assert!(!json.contains("private-unmatched"));
+            assert!(!json.contains("earlier"));
             let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(doc["room"], "group");
+            assert_eq!(
+                doc["candidates"],
+                serde_json::json!([["same",0],["same",null],["unique",1],["other",0]])
+            );
+            let json = candidates_json("id", &rows, &[]);
+            let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc["candidates"].as_array().unwrap().len(), 4);
+            assert!(doc["candidates"][0][1].is_null());
         }
 
         #[test]
@@ -2565,7 +2494,7 @@ end run
                 incoming,
             };
             let mut rows = vec![message(true, false), message(false, false)];
-            assert!(preview_json("id", &[], None).is_err());
+            assert!(preview_json("id", &[]).is_err());
             rows.push(message(false, is_incoming(table, left)));
             assert_eq!(
                 screen_rows(&rows).map(|(d, _)| d).collect::<Vec<_>>(),
@@ -2577,7 +2506,7 @@ end run
                 message(true, false),
             ]);
             rows.last_mut().unwrap().text = "line1\nline2".into();
-            let json = preview_json("id", &rows, None).unwrap();
+            let json = preview_json("id", &rows).unwrap();
             assert_eq!(json.lines().count(), 1);
             let data: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(data["rows"].as_array().unwrap().len(), 5);
