@@ -54,7 +54,7 @@ where
         signed_request::read_hmac_key,
         |req| gate(&req.room),
         |req| {
-            let json = ax_send::preview_via_ax(&req.room, &req.id)?;
+            let json = ax_send::preview_via_ax(&req.room, &req.id, req.group_preview())?;
             println!("{json}");
             Ok(())
         },
