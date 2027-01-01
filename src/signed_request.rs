@@ -10,15 +10,18 @@
 //! boundary against a caller that already holds the key or a uid-equal attacker.
 //!
 //! Wire format (stdin, one JSON object, unknown fields rejected):
-//! `{"v":2,"platform":"kakaotalk","room":"..","body":"..","id":"..","iat":<unix>,
+//! `{"v":3,"kind":"send","platform":"kakaotalk","room":"..","body":"..","id":"..","iat":<unix>,
 //!   "exp":<unix>,"confirm":"<64 hex>","history":["<64 hex>",...],"sig":"<64 hex>"}`
 //!
-//! Signed bytes: `msgcap-send-v2` followed, for each of platform, room, body, id, iat,
+//! Legacy v1 keeps its original domain and fields (no kind or history).
+//! It is reserved for the existing strict-name route. No v3 action can select it.
+//! A preview uses kind "preview", empty body and confirm, and an empty history.
+//! Signed bytes: `msgcap-send-v3` followed, for each of kind, platform, room, body, id, iat,
 //! exp, confirm and each history digest (in order), by `\n<byte length>:<utf-8 bytes>`. `iat`/`exp` are
 //! rendered as decimal. Length prefixes make the encoding injective.
 //!
 //! Order guarantee: parsing, key read, signature, time window and replay checks all
-//! happen in [`process`] before the sender closure (the only AX contact) is called.
+//! happen in [`process_actions`] before either AX closure is called.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -44,7 +47,7 @@ pub const SUPPORTED_PLATFORM: &str = "kakaotalk";
 pub const KEYCHAIN_SERVICE: &str = "msgcap-send-hmac";
 pub const KEYCHAIN_ACCOUNT: &str = "openkakao-signed-send";
 
-const DOMAIN: &str = "msgcap-send-v2";
+const DOMAIN: &str = "msgcap-send-v3";
 const ID_HASH_DOMAIN: &str = "msgcap-send-id-v1\n";
 const MIN_KEY_BYTES: usize = 16;
 const MAX_ROOM_BYTES: usize = 512;
@@ -56,6 +59,8 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 pub enum Code {
     Sent,
     ProbeOk,
+    PreviewOk,
+    ChatHistoryMissing,
     AxTrusted,
     ReqMalformed,
     PlatformUnsupported,
@@ -98,6 +103,8 @@ impl Code {
         match self {
             Code::Sent => "SENT",
             Code::ProbeOk => "PROBE_OK",
+            Code::PreviewOk => "PREVIEW_OK",
+            Code::ChatHistoryMissing => "CHAT_HISTORY_MISSING",
             Code::AxTrusted => "AX_TRUSTED",
             Code::ReqMalformed => "REQ_MALFORMED",
             Code::PlatformUnsupported => "PLATFORM_UNSUPPORTED",
@@ -138,7 +145,8 @@ impl Code {
 
     pub fn exit_code(self) -> i32 {
         match self {
-            Code::Sent | Code::ProbeOk | Code::AxTrusted => 0,
+            Code::Sent | Code::PreviewOk | Code::ProbeOk | Code::AxTrusted => 0,
+            Code::ChatHistoryMissing => 59,
             Code::ReqMalformed => 20,
             Code::PlatformUnsupported => 21,
             Code::SigMissing => 22,
@@ -311,6 +319,7 @@ pub fn render_result(code: Code, why: Option<Why>) -> String {
 /// A parsed request. `Debug` deliberately omits room and body.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
+    kind: String,
     pub platform: String,
     pub room: String,
     pub body: String,
@@ -336,6 +345,7 @@ impl fmt::Debug for Request {
 #[serde(deny_unknown_fields)]
 struct Raw {
     v: Option<i64>,
+    kind: Option<String>,
     platform: Option<String>,
     room: Option<String>,
     body: Option<String>,
@@ -343,8 +353,7 @@ struct Raw {
     iat: Option<i64>,
     exp: Option<i64>,
     confirm: Option<String>,
-    #[serde(default)] // Preserve SIG_MISSING for unsigned input. Empty history fails below.
-    history: Vec<String>,
+    history: Option<Vec<String>>,
     sig: Option<String>,
 }
 
@@ -363,12 +372,21 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
         Some(s) if !s.is_empty() => s,
         _ => return Err(SignedError(Code::SigMissing)),
     };
-    if parsed.v != Some(2)
-        || !(1..=3).contains(&parsed.history.len())
-        || !parsed.history.iter().all(|d| is_lower_hex(d, 64))
-    {
-        return Err(bad());
-    }
+    let (kind, history) = match parsed.v {
+        Some(1) => {
+            // Option maps explicit null to None. Reject even null extensions on v1.
+            let doc: serde_json::Value = serde_json::from_slice(raw).map_err(|_| bad())?;
+            if !doc.is_object() || doc.get("kind").is_some() || doc.get("history").is_some() {
+                return Err(bad());
+            }
+            ("telegram".to_owned(), Vec::new())
+        }
+        Some(3) => (
+            parsed.kind.ok_or_else(bad)?,
+            parsed.history.ok_or_else(bad)?,
+        ),
+        _ => return Err(bad()),
+    };
     let (platform, room, body, id, iat, exp, confirm) = match (
         parsed.platform,
         parsed.room,
@@ -381,16 +399,31 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
         (Some(p), Some(r), Some(b), Some(i), Some(t), Some(e), Some(c)) => (p, r, b, i, t, e, c),
         _ => return Err(bad()),
     };
+    match kind.as_str() {
+        "telegram"
+            if parsed.v == Some(1) && !body.trim().is_empty() && is_lower_hex(&confirm, 64) =>
+        {
+            ()
+        }
+        "preview" if body.is_empty() && confirm.is_empty() && history.is_empty() => (),
+        "send"
+            if !body.trim().is_empty()
+                && is_lower_hex(&confirm, 64)
+                && (1..=5).contains(&history.len())
+                && history.iter().all(|d| is_lower_hex(d, 64)) =>
+        {
+            ()
+        }
+        _ => return Err(bad()),
+    }
     if platform.is_empty()
         || room.is_empty()
         || room.len() > MAX_ROOM_BYTES
-        || body.trim().is_empty()
         || body.len() > MAX_BODY_BYTES
         || !(8..=64).contains(&id.len())
         || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        || !is_lower_hex(&confirm, 64)
         || exp != iat.checked_add(TTL_SECS).ok_or_else(bad)?
     {
         return Err(bad());
@@ -407,7 +440,8 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
             iat,
             exp,
             confirm,
-            history: parsed.history,
+            kind,
+            history,
         },
         sig,
     ))
@@ -415,10 +449,14 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
 
 /// Bytes covered by the signature (see module docs).
 pub fn canonical(r: &Request) -> Vec<u8> {
-    let mut out = DOMAIN.as_bytes().to_vec();
+    let legacy = r.kind == "telegram";
+    let mut out = if legacy { "msgcap-send-v1" } else { DOMAIN }
+        .as_bytes()
+        .to_vec();
     let iat = r.iat.to_string();
     let exp = r.exp.to_string();
     for field in [
+        r.kind.as_str(),
         r.platform.as_str(),
         r.room.as_str(),
         r.body.as_str(),
@@ -428,6 +466,7 @@ pub fn canonical(r: &Request) -> Vec<u8> {
         r.confirm.as_str(),
     ]
     .into_iter()
+    .skip(usize::from(legacy))
     .chain(r.history.iter().map(String::as_str))
     {
         out.push(b'\n');
@@ -556,46 +595,60 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-// Same full-text comparison as msgcap. Never accept just a notification prefix.
-fn history_digest(id: &str, text: &str) -> Option<String> {
+fn screen_hash(direction: &str, text: &str) -> String {
     let normalized = icu_normalizer::ComposingNormalizer::new_nfc().normalize(text);
     let text = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut distinct = std::collections::HashSet::new();
-    let mut count = 0;
-    for ch in text.chars().filter(|c| c.is_alphabetic()) {
-        count += 1;
-        distinct.insert(ch.to_lowercase().to_string());
-        if count >= 20 && distinct.len() >= 8 {
-            break;
+    hex::encode(Sha256::digest(format!(
+        "msgcap-screen-v3\n{direction}\n{text}"
+    )))
+}
+
+// Compare complete, ordered bubbles. A shorter render may drop a prefix only
+// at the top of the table, never a changed row in the middle or at the end.
+fn screen_matches<'a>(expected: &[String], rows: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let mut visible = Vec::new();
+    for (direction, text) in rows {
+        if text.trim().is_empty() {
+            continue;
         }
+        let hash = screen_hash(direction, text);
+        if matches!(text.trim(), "[사진]" | "[파일]") {
+            if expected.len() == 1 && expected[0] == hash {
+                return true;
+            }
+            continue;
+        }
+        visible.push(hash);
     }
-    if count < 20 || distinct.len() < 8 || (text.starts_with('[') && text.ends_with(']')) {
-        return None;
+    if visible.windows(expected.len()).any(|part| part == expected) {
+        return true;
     }
-    let mut h = Sha256::new();
-    h.update(id.as_bytes());
-    h.update(b"\n");
-    h.update(text.as_bytes());
-    Some(hex::encode(h.finalize()))
+    (1..expected.len()).any(|skip| {
+        visible.starts_with(&expected[skip..])
+            && !expected[..skip].iter().any(|older| visible.contains(older))
+    })
 }
 
 fn require_verified_send_at<'a>(
     room: &str,
     body: &str,
     now: i64,
-    mut incoming: impl Iterator<Item = &'a str>,
+    rows: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> anyhow::Result<()> {
     VERIFIED.with(|v| match v.borrow().as_ref() {
         None => Err(anyhow::Error::new(SignedError(Code::NoVerifiedRequest))),
-        Some(r) if r.room != room || r.body != body => {
+        Some(r)
+            if !matches!(r.kind.as_str(), "send" | "telegram")
+                || r.room != room
+                || r.body != body =>
+        {
             Err(anyhow::Error::new(SignedError(Code::RequestMismatch)))
         }
         Some(r) if now > r.exp => Err(anyhow::Error::new(SignedError(Code::SigExpired))),
-        Some(r)
-            if !incoming.any(|text| {
-                history_digest(&r.id, text).is_some_and(|d| r.history.contains(&d))
-            }) =>
-        {
+        Some(r) if r.kind == "send" && !screen_matches(&r.history, rows) => {
             Err(anyhow::Error::new(SignedError(Code::ChatHistoryMismatch)))
         }
         Some(_) => Ok(()),
@@ -605,13 +658,13 @@ fn require_verified_send_at<'a>(
 /// Replacement for `require_device_owner_auth` at the message commit point. Passes only
 /// while [`process`] has a verified request installed for this thread, the room and
 /// body about to be typed are byte-identical to it, its window has not closed,
-/// and the opened window has a matching incoming bubble.
+/// and for v3 its visible history agrees with the preview.
 pub fn require_verified_send<'a>(
     room: &str,
     body: &str,
-    incoming: impl Iterator<Item = &'a str>,
+    rows: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> anyhow::Result<()> {
-    require_verified_send_at(room, body, now_unix(), incoming)
+    require_verified_send_at(room, body, now_unix(), rows)
 }
 
 /// Replacement for `require_device_owner_auth` at the photo commit point: signed
@@ -810,6 +863,33 @@ where
     G: FnOnce(&Request) -> anyhow::Result<()>,
     S: FnOnce(&Request) -> anyhow::Result<Delivery>,
 {
+    process_actions(
+        raw,
+        now,
+        ledger_dir,
+        key,
+        gate,
+        |_| Err(SignedError(Code::ReqMalformed).into()),
+        send,
+    )
+}
+
+/// Only a verified send may install the thread-local composer authorization.
+pub fn process_actions<K, G, P, S>(
+    raw: &[u8],
+    now: i64,
+    ledger_dir: &Path,
+    key: K,
+    gate: G,
+    preview: P,
+    send: S,
+) -> (Code, Option<Why>)
+where
+    K: FnOnce() -> Result<Zeroizing<Vec<u8>>, Code>,
+    G: FnOnce(&Request) -> anyhow::Result<()>,
+    P: FnOnce(&Request) -> anyhow::Result<()>,
+    S: FnOnce(&Request) -> anyhow::Result<Delivery>,
+{
     let (req, sig) = match parse(raw) {
         Ok(v) => v,
         Err(e) => return (e.0, None),
@@ -826,6 +906,12 @@ where
     }
     if gate(&req).is_err() {
         return (Code::AllowlistDenied, None);
+    }
+    if req.kind == "preview" {
+        return match preview(&req) {
+            Ok(()) => (Code::PreviewOk, None),
+            Err(e) => classify_send_error_why(&e),
+        };
     }
     let _ctx = ContextGuard::install(&req);
     match send(&req) {
@@ -983,7 +1069,7 @@ mod tests {
     const CANARY_BODY: &str = "msgcap-test-canary body";
 
     const INCOMING: &str = "합성대조 가상문자열테스트 입력표본 가나다라마바";
-    const DIGEST: &str = "1c7d94da65e4a1f09f23eec4ebed82e69711cf4dd30680ef5ab4e815367b2ff2";
+    const DIGEST: &str = "e180918d215849ab7a03aedd0bead73103fb252e9583501afd0640dbc2718293";
 
     fn request(iat: i64) -> Request {
         Request {
@@ -994,6 +1080,7 @@ mod tests {
             iat,
             exp: iat + TTL_SECS,
             confirm: "ab".repeat(32),
+            kind: "send".into(),
             history: vec![DIGEST.into()],
         }
     }
@@ -1006,7 +1093,7 @@ mod tests {
 
     fn wire(r: &Request, sig: Option<&str>) -> Vec<u8> {
         let mut v = serde_json::json!({
-            "v": 2, "history": r.history, "platform": r.platform, "room": r.room, "body": r.body, "id": r.id,
+            "v": 3, "kind": r.kind, "history": r.history, "platform": r.platform, "room": r.room, "body": r.body, "id": r.id,
             "iat": r.iat, "exp": r.exp, "confirm": r.confirm,
         });
         if let Some(s) = sig {
@@ -1042,7 +1129,7 @@ mod tests {
             |r| {
                 c.send.set(c.send.get() + 1);
                 // Propagate a guard failure exactly like the real commit point would.
-                require_verified_send_at(&r.room, &r.body, now, [INCOMING].into_iter())?;
+                require_verified_send_at(&r.room, &r.body, now, [("in", INCOMING)].into_iter())?;
                 Ok(Delivery::Verified)
             },
         )
@@ -1072,11 +1159,27 @@ mod tests {
             iat: 1_793_119_000,
             exp: 1_793_119_600,
             confirm: "ab".repeat(32),
+            kind: "send".into(),
             history: vec![DIGEST.into()],
         };
         assert_eq!(
             sign(&r, &key),
-            "86d74736e2991fd548d80f2f324f17f0f5427cc0fe2b06eb54e782e4d97da55a"
+            "8f71fff3bf697c51211eaa1de535e0fccbab51a5044f501a614520d1d394a3bc"
+        );
+        let mut preview = r;
+        preview.kind = "telegram".into();
+        preview.history.clear();
+        assert_eq!(
+            sign(&preview, &key),
+            "25ce2471a520fc6064419be4ce7d07b0890a668e98bff5455ae3176bdcac5a2c"
+        );
+        preview.kind = "preview".into();
+        preview.body.clear();
+        preview.confirm.clear();
+        preview.history.clear();
+        assert_eq!(
+            sign(&preview, &key),
+            "82de6e098e1ff6390ae7f9867955b2b53fb488e0fc225341097358a26bffd4ff"
         );
     }
 
@@ -1099,8 +1202,8 @@ mod tests {
         assert_eq!(run(&signed(&r), NOW, dir.path(), &c), Code::Sent);
         assert_eq!((c.key.get(), c.gate.get(), c.send.get()), (1, 1, 1));
         // After process returns, the commit-point guard no longer passes.
-        let after =
-            require_verified_send_at(&r.room, &r.body, NOW, [INCOMING].into_iter()).unwrap_err();
+        let after = require_verified_send_at(&r.room, &r.body, NOW, [("in", INCOMING)].into_iter())
+            .unwrap_err();
         assert_eq!(
             classify_send_error(&after),
             Code::NoVerifiedRequest,
@@ -1204,7 +1307,6 @@ mod tests {
         // A different request id is independent.
         let mut other = request(NOW);
         other.id = "req-0002-abcd".into();
-        other.history = vec![history_digest(&other.id, INCOMING).unwrap()];
         assert_eq!(run(&signed(&other), NOW, dir.path(), &c2), Code::Sent);
     }
 
@@ -1379,19 +1481,25 @@ mod tests {
 
     #[test]
     fn commit_point_guard_requires_context_and_exact_match() {
-        let none = require_verified_send_at("r", "b", NOW, [INCOMING].into_iter()).unwrap_err();
+        let none =
+            require_verified_send_at("r", "b", NOW, [("in", INCOMING)].into_iter()).unwrap_err();
         assert_eq!(classify_send_error(&none), Code::NoVerifiedRequest);
         let r = request(NOW);
         let _g = ContextGuard::install(&r);
-        assert!(require_verified_send_at(&r.room, &r.body, NOW, [INCOMING].into_iter()).is_ok());
-        let mismatch = require_verified_send_at(&r.room, "other body", NOW, [INCOMING].into_iter())
-            .unwrap_err();
+        assert!(
+            require_verified_send_at(&r.room, &r.body, NOW, [("in", INCOMING)].into_iter()).is_ok()
+        );
+        let mismatch =
+            require_verified_send_at(&r.room, "other body", NOW, [("in", INCOMING)].into_iter())
+                .unwrap_err();
         assert_eq!(classify_send_error(&mismatch), Code::RequestMismatch);
-        let mismatch = require_verified_send_at("other room", &r.body, NOW, [INCOMING].into_iter())
-            .unwrap_err();
+        let mismatch =
+            require_verified_send_at("other room", &r.body, NOW, [("in", INCOMING)].into_iter())
+                .unwrap_err();
         assert_eq!(classify_send_error(&mismatch), Code::RequestMismatch);
-        let late = require_verified_send_at(&r.room, &r.body, r.exp + 1, [INCOMING].into_iter())
-            .unwrap_err();
+        let late =
+            require_verified_send_at(&r.room, &r.body, r.exp + 1, [("in", INCOMING)].into_iter())
+                .unwrap_err();
         assert_eq!(classify_send_error(&late), Code::SigExpired);
     }
 
@@ -1406,7 +1514,7 @@ mod tests {
             || Ok(Zeroizing::new(KEY.to_vec())),
             |_| Ok(()),
             |r| {
-                require_verified_send_at(&r.room, &r.body, NOW, ["other"].into_iter())?;
+                require_verified_send_at(&r.room, &r.body, NOW, [("in", "other")].into_iter())?;
                 panic!("must not reach the composer")
             },
         );
@@ -1418,7 +1526,42 @@ mod tests {
     }
 
     #[test]
-    fn history_is_mandatory_bounded_and_v2_only() {
+    fn only_original_v1_can_send_without_a_screen_check() {
+        let mut r = request(NOW);
+        let mut v: serde_json::Value = serde_json::from_slice(&signed(&r)).unwrap();
+        v["kind"] = "telegram".into();
+        assert_rejected(&serde_json::to_vec(&v).unwrap(), NOW, Code::ReqMalformed, 0);
+        v["v"] = 1.into();
+        v.as_object_mut().unwrap().remove("kind");
+        v["history"] = serde_json::Value::Null;
+        assert_rejected(&serde_json::to_vec(&v).unwrap(), NOW, Code::ReqMalformed, 0);
+        v.as_object_mut().unwrap().remove("history");
+        assert_rejected(&serde_json::to_vec(&v).unwrap(), NOW, Code::SigMismatch, 1);
+        r.kind = "telegram".into();
+        r.history.clear();
+        v["sig"] = sign(&r, &KEY).into();
+        let raw = serde_json::to_vec(&v).unwrap();
+        let dir = tmp();
+        let code = process(
+            &raw,
+            NOW,
+            dir.path(),
+            || Ok(Zeroizing::new(KEY.to_vec())),
+            |_| Ok(()),
+            |req| {
+                require_verified_send_at(&req.room, &req.body, NOW, std::iter::empty())?;
+                Ok(Delivery::Verified)
+            },
+        );
+        assert_eq!(code, Code::Sent);
+        assert_eq!(
+            run(&raw, NOW, dir.path(), &Counters::default()),
+            Code::SigReplay
+        );
+    }
+
+    #[test]
+    fn history_is_mandatory_bounded_and_v3_only() {
         let valid: serde_json::Value = serde_json::from_slice(&signed(&request(NOW))).unwrap();
         let reject = |v: &serde_json::Value| {
             assert_rejected(&serde_json::to_vec(v).unwrap(), NOW, Code::ReqMalformed, 0)
@@ -1433,7 +1576,9 @@ mod tests {
         let mut v = valid.clone();
         v["v"] = 1.into();
         reject(&v);
-        for history in [vec![], vec!["short"], vec![DIGEST; 4]] {
+        v["v"] = 2.into();
+        reject(&v);
+        for history in [vec![], vec!["short"], vec![DIGEST; 6]] {
             let mut v = valid.clone();
             v["history"] = serde_json::json!(history);
             reject(&v);
@@ -1441,46 +1586,110 @@ mod tests {
     }
 
     #[test]
-    fn history_guard_requires_full_recent_incoming_text_and_returns_only_a_code() {
+    fn screen_matching_accepts_short_text_both_directions_and_new_rows() {
+        assert_eq!(screen_hash("in", INCOMING), DIGEST);
         assert_eq!(
-            history_digest("req-0001-abcd", INCOMING).as_deref(),
-            Some(DIGEST)
+            screen_hash("in", "가 나"),
+            screen_hash("in", "\u{1100}\u{1161}\r\n 나")
         );
-        for weak in [
-            "[사진]",
-            "[파일]",
-            "이모티콘",
-            "abcdefghijklmnopqrs1234",
-            "ㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋ",
-        ] {
-            assert!(history_digest("x", weak).is_none());
-        }
-        assert_ne!(
-            history_digest("req-0002-abcd", INCOMING).as_deref(),
-            Some(DIGEST)
-        );
-        let mut r = request(NOW);
-        r.history.insert(0, "ff".repeat(32));
-        let _g = ContextGuard::install(&r);
-        let equivalent = INCOMING
-            .replace(' ', "  \r\n")
-            .replace('가', "\u{1100}\u{1161}");
-        let check =
-            |rows: &[&str]| require_verified_send_at(&r.room, &r.body, NOW, rows.iter().copied());
-        assert!(check(&["other", &equivalent]).is_ok());
-        let longer = format!("{INCOMING} extra");
-        for rows in [
+        let a = ("in", "ㅇㅇ");
+        let b = ("out", "1");
+        let c = ("in", "3");
+        let photo = ("in", "[사진]");
+        let expected = [a, b, c].map(|(d, t)| screen_hash(d, t));
+        let check = |rows: &[(&str, &str)]| screen_matches(&expected, rows.iter().copied());
+        assert!(check(&[c, a, photo, b, c, a]));
+        assert!(check(&[b, c, ("out", "4")]));
+        assert!(check(&[c]));
+        for bad in [
             vec![],
-            vec!["other"],
-            vec![&INCOMING[..INCOMING.len() - 3]],
-            vec![longer.as_str()],
+            vec![a, b],
+            vec![a, c],
+            vec![c, b, a],
+            vec![a, ("in", "1"), c],
+            vec![a, b, ("in", "34")],
         ] {
-            let err = check(&rows).unwrap_err();
-            let (code, why) = classify_send_error_why(&err);
-            assert_eq!(render_result(code, why), "CHAT_HISTORY_MISMATCH\n");
-            assert_eq!(code.exit_code(), 58);
+            assert!(!check(&bad));
         }
-        assert!(!format!("{r:?}").contains(DIGEST));
+        assert!(screen_matches(&expected[..1], [a].into_iter()));
+        assert!(!screen_matches(
+            &expected[..1],
+            [("out", "ㅇㅇ")].into_iter()
+        ));
+        let media = [screen_hash(photo.0, photo.1)];
+        assert!(screen_matches(&media, [photo, b].into_iter()));
+        assert!(!screen_matches(&media, [b].into_iter()));
+        assert!(!screen_matches(
+            &[expected[0].clone(), expected[0].clone()],
+            [a].into_iter()
+        ));
+        assert!(!format!("{:?}", request(NOW)).contains(DIGEST));
+    }
+
+    #[test]
+    fn signed_preview_checks_expiry_and_allowlist_before_reading() {
+        let mut r = request(NOW);
+        r.kind = "preview".into();
+        r.body.clear();
+        r.confirm.clear();
+        r.history.clear();
+        let dir = tmp();
+        let raw = signed(&r);
+        let denied = |now| {
+            process_actions(
+                &raw,
+                now,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| anyhow::bail!("denied"),
+                |_| panic!("unauthorised preview"),
+                |_| panic!("preview reached send"),
+            )
+            .0
+        };
+        assert_eq!(denied(r.exp + 1), Code::SigExpired);
+        assert_eq!(denied(NOW), Code::AllowlistDenied);
+        assert_eq!(denied(NOW), Code::SigReplay);
+    }
+
+    #[test]
+    fn signed_preview_is_read_only_replay_protected_and_cannot_become_a_send() {
+        let mut r = request(NOW);
+        r.kind = "preview".into();
+        r.body.clear();
+        r.confirm.clear();
+        r.history.clear();
+        let dir = tmp();
+        let raw = signed(&r);
+        let preview = || {
+            process_actions(
+                &raw,
+                NOW,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| Ok(()),
+                |req| {
+                    let err = require_verified_send_at(&req.room, "", NOW, std::iter::empty())
+                        .unwrap_err();
+                    assert_eq!(classify_send_error(&err), Code::NoVerifiedRequest);
+                    Ok(())
+                },
+                |_| panic!("preview reached send"),
+            )
+        };
+        assert_eq!(preview().0, Code::PreviewOk);
+        assert_eq!(preview().0, Code::SigReplay);
+        assert_rejected(
+            &wire(&request(NOW), Some(&sign(&r, &KEY))),
+            NOW,
+            Code::SigMismatch,
+            1,
+        );
+        r.kind = "send".into();
+        assert_rejected(&signed(&r), NOW, Code::ReqMalformed, 0);
+        let mut t = request(NOW);
+        t.kind = "preview".into();
+        assert_rejected(&signed(&t), NOW, Code::ReqMalformed, 0);
     }
 
     #[test]
@@ -1689,6 +1898,8 @@ mod tests {
         let all = [
             Code::Sent,
             Code::ProbeOk,
+            Code::PreviewOk,
+            Code::ChatHistoryMissing,
             Code::AxTrusted,
             Code::ReqMalformed,
             Code::PlatformUnsupported,
@@ -1738,7 +1949,7 @@ mod tests {
                 assert!(exits.insert(c.exit_code()));
             }
         }
-        for ok in [Code::Sent, Code::ProbeOk, Code::AxTrusted] {
+        for ok in [Code::Sent, Code::PreviewOk, Code::ProbeOk, Code::AxTrusted] {
             assert_eq!(ok.exit_code(), 0);
         }
     }
@@ -1810,6 +2021,8 @@ mod tests {
     const ALL_CODES: &[Code] = &[
         Code::Sent,
         Code::ProbeOk,
+        Code::PreviewOk,
+        Code::ChatHistoryMissing,
         Code::AxTrusted,
         Code::ReqMalformed,
         Code::PlatformUnsupported,

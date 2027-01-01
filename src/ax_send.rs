@@ -1860,11 +1860,35 @@ end run
         Ok(observations(read_visible_messages_from_table(table)?))
     }
 
-    fn incoming_texts(messages: &[AxMessage]) -> impl Iterator<Item = &str> {
+    fn screen_rows(messages: &[AxMessage]) -> impl Iterator<Item = (&str, &str)> {
         messages
             .iter()
-            .filter(|m| m.incoming && !m.outgoing)
-            .map(|m| m.text.as_str())
+            .filter(|m| !m.text.trim().is_empty())
+            .map(|m| {
+                let direction = if m.outgoing {
+                    "out"
+                } else if m.incoming {
+                    "in"
+                } else {
+                    "unknown"
+                };
+                (direction, m.text.as_str())
+            })
+    }
+
+    fn preview_json(id: &str, messages: &[AxMessage]) -> Result<String> {
+        use openkakao_cli::signed_request::{Code, SignedError};
+        let rows: Vec<_> = screen_rows(messages).collect();
+        if rows.is_empty() {
+            return Err(SignedError(Code::ChatHistoryMissing).into());
+        }
+        let rows = &rows[rows.len().saturating_sub(5)..];
+        Ok(serde_json::json!({"id": id, "rows": rows}).to_string())
+    }
+
+    pub fn preview_via_ax(chat: &str, id: &str) -> Result<String> {
+        let messages = read_via_ax(chat, usize::MAX)?;
+        preview_json(id, &messages)
     }
 
     fn observations(messages: Vec<AxMessage>) -> Vec<super::DeliveryObservation> {
@@ -2152,6 +2176,10 @@ end run
                 if !msgs.is_empty() {
                     break msgs;
                 }
+                if Instant::now() >= deadline {
+                    use openkakao_cli::signed_request::{Code, SignedError};
+                    return Err(SignedError(Code::ChatHistoryMissing).into());
+                }
             }
             if Instant::now() >= deadline {
                 anyhow::bail!("chat window did not open (or has no visible messages) in time");
@@ -2224,7 +2252,7 @@ end run
         openkakao_cli::signed_request::require_verified_send(
             chat_display_name,
             message,
-            incoming_texts(&messages),
+            screen_rows(&messages),
         )?;
         let baseline = observations(messages);
 
@@ -2392,7 +2420,7 @@ end run
         use super::*;
 
         #[test]
-        fn history_excludes_outgoing_centered_and_unknown_bubbles() {
+        fn preview_and_send_use_the_same_directions_and_recent_rows() {
             let table = Some((20.0, 100.0));
             let left = Some((30.0, 40.0));
             let message = |outgoing, incoming| AxMessage {
@@ -2402,9 +2430,24 @@ end run
                 incoming,
             };
             let mut rows = vec![message(true, false), message(false, false)];
-            assert_eq!(incoming_texts(&rows).count(), 0);
+            assert!(preview_json("id", &[]).is_err());
             rows.push(message(false, is_incoming(table, left)));
-            assert_eq!(incoming_texts(&rows).collect::<Vec<_>>(), ["synthetic"]);
+            assert_eq!(
+                screen_rows(&rows).map(|(d, _)| d).collect::<Vec<_>>(),
+                ["out", "unknown", "in"]
+            );
+            rows.extend([
+                message(true, false),
+                message(false, true),
+                message(true, false),
+            ]);
+            rows.last_mut().unwrap().text = "line1\nline2".into();
+            let json = preview_json("id", &rows).unwrap();
+            assert_eq!(json.lines().count(), 1);
+            let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(data["rows"].as_array().unwrap().len(), 5);
+            assert_eq!(data["rows"][0][0], "unknown");
+            assert_eq!(data["rows"][4][1], "line1\nline2");
             assert!(!is_incoming(None, left));
             for bubble in [
                 None,
@@ -2448,8 +2491,8 @@ end run
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    read_via_ax, scrape_chat_list, send_photo_via_ax_classified, send_via_ax_classified,
-    ChatListRow,
+    preview_via_ax, read_via_ax, scrape_chat_list, send_photo_via_ax_classified,
+    send_via_ax_classified, ChatListRow,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -2485,6 +2528,10 @@ mod stub {
         ))
     }
 
+    pub fn preview_via_ax(_chat: &str, _id: &str) -> Result<String> {
+        Err(anyhow!("preview requires macOS"))
+    }
+
     pub fn read_via_ax(_chat_display_name: &str, _count: usize) -> Result<Vec<AxMessage>> {
         Err(anyhow!(
             "ax-read (AX automation) is only supported on macOS"
@@ -2511,8 +2558,8 @@ mod stub {
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
-    read_via_ax, scrape_chat_list, send_photo_via_ax_classified, send_via_ax_classified,
-    ChatListRow,
+    preview_via_ax, read_via_ax, scrape_chat_list, send_photo_via_ax_classified,
+    send_via_ax_classified, ChatListRow,
 };
 
 /// Turn a classified outcome into the caller-facing result. `Uncertain` must
