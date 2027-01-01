@@ -659,6 +659,15 @@ fn screen_matches<'a>(expected: &[String], rows: impl Iterator<Item = (&'a str, 
     })
 }
 
+/// Only a signed session send compares a fresh transcript with a preview.
+pub fn session_send_active() -> bool {
+    VERIFIED.with(|v| {
+        v.borrow()
+            .as_ref()
+            .is_some_and(|r| matches!(r.kind.as_str(), "send" | "group-send"))
+    })
+}
+
 fn require_verified_send_at<'a>(
     room: &str,
     body: &str,
@@ -1155,6 +1164,7 @@ mod tests {
             },
             |r| {
                 c.send.set(c.send.get() + 1);
+                assert_eq!(session_send_active(), r.kind != "telegram");
                 // Propagate a guard failure exactly like the real commit point would.
                 require_verified_send_at(&r.room, &r.body, now, [("in", INCOMING)].into_iter())?;
                 Ok(Delivery::Verified)
@@ -1524,6 +1534,7 @@ mod tests {
         let none =
             require_verified_send_at("r", "b", NOW, [("in", INCOMING)].into_iter()).unwrap_err();
         assert_eq!(classify_send_error(&none), Code::NoVerifiedRequest);
+        assert!(!session_send_active());
         let r = request(NOW);
         let _g = ContextGuard::install(&r);
         assert!(
@@ -1589,6 +1600,7 @@ mod tests {
             || Ok(Zeroizing::new(KEY.to_vec())),
             |_| Ok(()),
             |req| {
+                assert!(!session_send_active());
                 require_verified_send_at(&req.room, &req.body, NOW, std::iter::empty())?;
                 Ok(Delivery::Verified)
             },

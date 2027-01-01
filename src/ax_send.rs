@@ -1836,6 +1836,54 @@ end run
         })
     }
 
+    // A newly opened window can jump back to its unread marker after layout.
+    fn settle_bottom(mut at_bottom: impl FnMut() -> bool, mut scroll: impl FnMut()) -> bool {
+        let mut bottom = at_bottom();
+        for _ in 0..3 {
+            if !bottom {
+                scroll();
+            }
+            sleep(LIST_SCROLL_SETTLE);
+            let next = at_bottom();
+            if bottom && next {
+                return true;
+            }
+            bottom = next;
+        }
+        false
+    }
+
+    fn scroll_to_latest(table: &AXUIElement) -> bool {
+        let bar = || {
+            let area = ancestor_with_role(table, "AXScrollArea")?;
+            attr_as_element(&area, "AXVerticalScrollBar").or_else(|| vertical_scroll_bar(&area))
+        };
+        settle_bottom(
+            || bar().as_ref().and_then(scroll_bar_value) == Some(1.0),
+            || {
+                if let Some(bar) = bar() {
+                    let value: AXAttribute<CFType> = AXAttribute::new(&CFString::new("AXValue"));
+                    if bar
+                        .set_attribute(&value, CFNumber::from(1.0).as_CFType())
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                // The last exposed row may only be the last rendered one.
+                if let Ok(rows) = table.children() {
+                    if let Some(row) = (0..rows.len())
+                        .rev()
+                        .filter_map(|i| rows.get(i))
+                        .find(|el| role(el) == "AXRow")
+                    {
+                        let _ = row.perform_action(&CFString::new("AXScrollToVisible"));
+                    }
+                }
+            },
+        )
+    }
+
     /// Scrape every message bubble currently rendered in a chat window's
     /// message list, in on-screen (chronological) order. A row with an
     /// `AXTextArea` is a text message; a row with no `AXTextArea` but an
@@ -1843,17 +1891,26 @@ end run
     /// share-labeled `AXButton` ("공유") becomes "[파일]". Rows matching none
     /// of these (date separators, system notices) are skipped, same as
     /// before.
-    fn read_visible_messages(window: &AXUIElement) -> Result<Vec<AxMessage>> {
+    fn read_visible_messages(window: &AXUIElement, latest: bool) -> Result<(Vec<AxMessage>, bool)> {
         let snap = snapshot(window)?;
         let Some(table) = snap.find_first("AXTable") else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
-        Ok(read_visible_messages_from_node(table))
+        if latest {
+            return read_table(&table.element, true);
+        }
+        Ok((read_visible_messages_from_node(table), false))
+    }
+
+    fn read_table(table: &AXUIElement, latest: bool) -> Result<(Vec<AxMessage>, bool)> {
+        let at_bottom = latest && scroll_to_latest(table);
+        let snap = snapshot(table)?;
+        Ok((read_visible_messages_from_node(&snap), at_bottom))
     }
 
     fn read_visible_messages_from_table(table: &AXUIElement) -> Result<Vec<AxMessage>> {
-        let snap = snapshot(table)?;
-        Ok(read_visible_messages_from_node(&snap))
+        let latest = openkakao_cli::signed_request::session_send_active();
+        Ok(read_table(table, latest)?.0)
     }
 
     fn delivery_observations(table: &AXUIElement) -> Result<Vec<super::DeliveryObservation>> {
@@ -1891,14 +1948,14 @@ end run
         serde_json::json!({"id": id, "candidates": candidates}).to_string()
     }
 
-    fn preview_json(id: &str, messages: &[AxMessage]) -> Result<String> {
+    fn preview_json(id: &str, messages: &[AxMessage], at_bottom: bool) -> Result<String> {
         use openkakao_cli::signed_request::{Code, SignedError};
         let rows: Vec<_> = screen_rows(messages).collect();
         if rows.is_empty() {
             return Err(SignedError(Code::ChatHistoryMissing).into());
         }
         let rows = &rows[rows.len().saturating_sub(5)..];
-        Ok(serde_json::json!({"id": id, "rows": rows}).to_string())
+        Ok(serde_json::json!({"id": id, "rows": rows, "at_bottom": at_bottom}).to_string())
     }
 
     pub fn preview_via_ax(chat: &str, id: &str, list: Option<&[String]>) -> Result<String> {
@@ -1906,8 +1963,8 @@ end run
             let rows = chat_list_snapshot(false)?;
             return Ok(candidates_json(id, &rows, hashes));
         }
-        let messages = read_via_ax(chat, usize::MAX)?;
-        preview_json(id, &messages)
+        let (messages, at_bottom) = read_chat(chat, usize::MAX, true)?;
+        preview_json(id, &messages, at_bottom)
     }
 
     fn observations(messages: Vec<AxMessage>) -> Vec<super::DeliveryObservation> {
@@ -2180,6 +2237,14 @@ end run
     /// messages already rendered on screen are returned — older history requires
     /// scrolling up in KakaoTalk first.
     pub fn read_via_ax(chat_display_name: &str, count: usize) -> Result<Vec<AxMessage>> {
+        Ok(read_chat(chat_display_name, count, false)?.0)
+    }
+
+    fn read_chat(
+        chat_display_name: &str,
+        count: usize,
+        latest: bool,
+    ) -> Result<(Vec<AxMessage>, bool)> {
         let debug = std::env::var("OPENKAKAO_CLI_DEBUG").is_ok();
         let start = Instant::now();
         let pid = find_kakaotalk_pid()?;
@@ -2189,11 +2254,11 @@ end run
         open_chat_row(&app, chat_display_name)?;
 
         let deadline = Instant::now() + OPEN_CHAT_TIMEOUT;
-        let mut messages = loop {
+        let (mut messages, at_bottom) = loop {
             if let Some(window) = find_chat_window(&app, chat_display_name)? {
-                let msgs = read_visible_messages(&window)?;
+                let (msgs, at_bottom) = read_visible_messages(&window, latest)?;
                 if !msgs.is_empty() {
-                    break msgs;
+                    break (msgs, at_bottom);
                 }
                 if Instant::now() >= deadline {
                     use openkakao_cli::signed_request::{Code, SignedError};
@@ -2211,7 +2276,7 @@ end run
         if debug {
             eprintln!("[ax_send] read_via_ax: total {:?}", start.elapsed());
         }
-        Ok(messages)
+        Ok((messages, at_bottom))
     }
 
     /// Send to exactly one chat and classify the result by commit point.
@@ -2484,6 +2549,25 @@ end run
         }
 
         #[test]
+        fn bottom_requires_stable_readback_after_scrolling() {
+            for (positions, expected, moves) in [
+                ([false, true, true, true], true, 1),
+                ([true, false, true, true], true, 1),
+                ([true; 4], true, 0),
+                ([false; 4], false, 3),
+                ([false, false, false, true], false, 3),
+            ] {
+                let mut readings = positions.into_iter();
+                let mut writes = 0;
+                assert_eq!(
+                    settle_bottom(|| readings.next().unwrap(), || writes += 1),
+                    expected
+                );
+                assert_eq!(writes, moves);
+            }
+        }
+
+        #[test]
         fn preview_and_send_use_the_same_directions_and_recent_rows() {
             let table = Some((20.0, 100.0));
             let left = Some((30.0, 40.0));
@@ -2494,7 +2578,7 @@ end run
                 incoming,
             };
             let mut rows = vec![message(true, false), message(false, false)];
-            assert!(preview_json("id", &[]).is_err());
+            assert!(preview_json("id", &[], false).is_err());
             rows.push(message(false, is_incoming(table, left)));
             assert_eq!(
                 screen_rows(&rows).map(|(d, _)| d).collect::<Vec<_>>(),
@@ -2506,9 +2590,14 @@ end run
                 message(true, false),
             ]);
             rows.last_mut().unwrap().text = "line1\nline2".into();
-            let json = preview_json("id", &rows).unwrap();
+            let json = preview_json("id", &rows, false).unwrap();
             assert_eq!(json.lines().count(), 1);
             let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(data["at_bottom"], false);
+            let confirmed: serde_json::Value =
+                serde_json::from_str(&preview_json("id", &rows, true).unwrap()).unwrap();
+            assert_eq!(confirmed["at_bottom"], true);
+            assert_eq!(confirmed["rows"], data["rows"]);
             assert_eq!(data["rows"].as_array().unwrap().len(), 5);
             assert_eq!(data["rows"][0][0], "unknown");
             assert_eq!(data["rows"][4][1], "line1\nline2");
