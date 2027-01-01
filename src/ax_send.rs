@@ -684,6 +684,7 @@ mod imp {
 
     struct SnapshotBudget {
         started_at: Instant,
+        deadline: Instant,
         nodes: usize,
         visited: HashSet<usize>,
         exhausted: bool,
@@ -701,8 +702,13 @@ mod imp {
     /// first missing one), so they cost no extra round-trip and simply fail
     /// the `downcast` to `None`.
     fn snapshot(root: &AXUIElement) -> Result<AxNode> {
+        snapshot_until(root, Instant::now() + SNAPSHOT_MAX_DURATION)
+    }
+
+    fn snapshot_until(root: &AXUIElement, deadline: Instant) -> Result<AxNode> {
         let mut budget = SnapshotBudget {
             started_at: Instant::now(),
+            deadline: deadline.min(Instant::now() + SNAPSHOT_MAX_DURATION),
             nodes: 0,
             visited: HashSet::new(),
             exhausted: false,
@@ -739,7 +745,7 @@ mod imp {
         }
         if depth > SNAPSHOT_MAX_DEPTH
             || budget.nodes >= SNAPSHOT_MAX_NODES
-            || budget.started_at.elapsed() >= SNAPSHOT_MAX_DURATION
+            || Instant::now() >= budget.deadline
         {
             budget.exhausted = true;
             return AxNode {
@@ -776,7 +782,7 @@ mod imp {
                 &mut values_ref,
             )
         };
-        if budget.started_at.elapsed() >= SNAPSHOT_MAX_DURATION {
+        if Instant::now() >= budget.deadline {
             budget.exhausted = true;
         }
         if err != 0 || values_ref.is_null() {
@@ -1813,7 +1819,7 @@ end run
     }
 
     /// One message bubble scraped from a chat window's AX message list.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq)]
     pub struct AxMessage {
         /// The time label's `AXHelp` text (full date, e.g. "2026. 6. 17.") if
         /// present, else its plain displayed value (e.g. "14:32").
@@ -1853,11 +1859,12 @@ end run
         false
     }
 
+    fn transcript_bar(area: &AXUIElement) -> Option<AXUIElement> {
+        attr_as_element(area, "AXVerticalScrollBar").or_else(|| vertical_scroll_bar(area))
+    }
+
     fn scroll_to_latest(table: &AXUIElement) -> bool {
-        let bar = || {
-            let area = ancestor_with_role(table, "AXScrollArea")?;
-            attr_as_element(&area, "AXVerticalScrollBar").or_else(|| vertical_scroll_bar(&area))
-        };
+        let bar = || transcript_bar(&ancestor_with_role(table, "AXScrollArea")?);
         settle_bottom(
             || bar().as_ref().and_then(scroll_bar_value) == Some(1.0),
             || {
@@ -1884,6 +1891,100 @@ end run
         )
     }
 
+    enum ReadMode {
+        Visible,
+        Preview,
+        History(usize),
+    }
+
+    // Only join at a unique contiguous boundary. Equal bubbles within a page stay distinct.
+    fn prepend_page(rows: &mut Vec<AxMessage>, mut older: Vec<AxMessage>) -> bool {
+        let mut offsets = (0..older.len()).filter(|&i| {
+            let shared = (older.len() - i).min(rows.len());
+            // A lone repeated bubble can otherwise bridge two unrelated pages.
+            let min_shared = if older.len() >= 3 && rows.len() >= 2 {
+                2
+            } else {
+                1
+            };
+            shared >= min_shared && older[i..i + shared] == rows[..shared]
+        });
+        let Some(offset) = offsets.next() else {
+            return false;
+        };
+        if offset == 0 || offsets.next().is_some() {
+            return false;
+        }
+        older.truncate(offset);
+        older.append(rows);
+        *rows = older;
+        true
+    }
+
+    // Advance less than one viewport so consecutive pages overlap. If the AX
+    // range is virtualized, retry from the same starting value with smaller steps.
+    fn page_up(table: &AXUIElement, rows: &mut Vec<AxMessage>, deadline: Instant) -> bool {
+        let Some(area) = ancestor_with_role(table, "AXScrollArea") else {
+            return false;
+        };
+        let Some(bar) = transcript_bar(&area) else {
+            return false;
+        };
+        let Some(start) = scroll_bar_value(&bar) else {
+            return false;
+        };
+        let mut step = match (attr_as_frame(&area), attr_as_frame(table)) {
+            (Some((_, view)), Some((_, content))) if content.height > view.height => {
+                (0.6 * view.height / (content.height - view.height)).min(1.0)
+            }
+            _ => 0.05,
+        };
+        let value: AXAttribute<CFType> = AXAttribute::new(&CFString::new("AXValue"));
+        for _ in 0..5 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let next = (start - step).max(0.0);
+            if bar
+                .set_attribute(&value, CFNumber::from(next).as_CFType())
+                .is_err()
+            {
+                break;
+            }
+            sleep(LIST_SCROLL_SETTLE);
+            let Ok(snap) = snapshot_until(table, deadline) else {
+                break;
+            };
+            let mut older = read_visible_messages_from_node(&snap);
+            older.retain(|m| !m.text.trim().is_empty());
+            if !older.is_empty() && rows.starts_with(&older) {
+                // A small movement can leave the same rendered rows in place.
+                step = (step * 2.0).min(start);
+            } else if prepend_page(rows, older) {
+                return true;
+            } else {
+                step = (start - next) * 0.5;
+            }
+        }
+        false
+    }
+
+    fn collect_history(
+        count: usize,
+        mut bottom: impl FnMut() -> bool,
+        first: impl FnOnce() -> Result<Vec<AxMessage>>,
+        mut earlier: impl FnMut(&mut Vec<AxMessage>) -> bool,
+    ) -> Result<(Vec<AxMessage>, bool, bool)> {
+        let at_bottom = bottom();
+        let result = first().map(|mut rows| {
+            rows.retain(|m| !m.text.trim().is_empty());
+            while !rows.is_empty() && rows.len() < count && earlier(&mut rows) {}
+            rows.split_off(rows.len().saturating_sub(count))
+        });
+        let restored = bottom();
+        Ok((result?, at_bottom, restored))
+    }
+
     /// Scrape every message bubble currently rendered in a chat window's
     /// message list, in on-screen (chronological) order. A row with an
     /// `AXTextArea` is a text message; a row with no `AXTextArea` but an
@@ -1891,15 +1992,35 @@ end run
     /// share-labeled `AXButton` ("공유") becomes "[파일]". Rows matching none
     /// of these (date separators, system notices) are skipped, same as
     /// before.
-    fn read_visible_messages(window: &AXUIElement, latest: bool) -> Result<(Vec<AxMessage>, bool)> {
+    fn read_visible_messages(
+        window: &AXUIElement,
+        mode: &ReadMode,
+        deadline: Instant,
+    ) -> Result<(Vec<AxMessage>, bool, bool)> {
         let snap = snapshot(window)?;
         let Some(table) = snap.find_first("AXTable") else {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, false));
         };
-        if latest {
-            return read_table(&table.element, true);
+        match mode {
+            ReadMode::Visible => Ok((read_visible_messages_from_node(table), false, false)),
+            ReadMode::Preview => {
+                let (rows, bottom) = read_table(&table.element, true)?;
+                Ok((rows, bottom, false))
+            }
+            ReadMode::History(n) => {
+                let table = &table.element;
+                collect_history(
+                    *n,
+                    || scroll_to_latest(table),
+                    || {
+                        Ok(read_visible_messages_from_node(&snapshot_until(
+                            table, deadline,
+                        )?))
+                    },
+                    |rows| page_up(table, rows, deadline),
+                )
+            }
         }
-        Ok((read_visible_messages_from_node(table), false))
     }
 
     fn read_table(table: &AXUIElement, latest: bool) -> Result<(Vec<AxMessage>, bool)> {
@@ -1917,7 +2038,7 @@ end run
         Ok(observations(read_visible_messages_from_table(table)?))
     }
 
-    fn screen_rows(messages: &[AxMessage]) -> impl Iterator<Item = (&str, &str)> {
+    fn screen_rows(messages: &[AxMessage]) -> impl DoubleEndedIterator<Item = (&str, &str)> {
         messages
             .iter()
             .filter(|m| !m.text.trim().is_empty())
@@ -1958,12 +2079,38 @@ end run
         Ok(serde_json::json!({"id": id, "rows": rows, "at_bottom": at_bottom}).to_string())
     }
 
-    pub fn preview_via_ax(chat: &str, id: &str, list: Option<&[String]>) -> Result<String> {
+    fn history_json(id: &str, messages: &[AxMessage], at_bottom: bool, restored: bool) -> String {
+        // Leave room for the envelope and PREVIEW_OK. Keep a contiguous suffix.
+        let mut budget = 4 * 1024 * 1024 - 256;
+        let mut rows = Vec::new();
+        for row in screen_rows(messages).rev() {
+            let size = serde_json::json!(row).to_string().len() + 1;
+            if size > budget {
+                break;
+            }
+            budget -= size;
+            rows.push(row);
+        }
+        rows.reverse();
+        serde_json::json!({"id": id, "rows": rows, "at_bottom": at_bottom, "restored": restored})
+            .to_string()
+    }
+
+    pub fn preview_via_ax(
+        chat: &str,
+        id: &str,
+        list: Option<&[String]>,
+        history: Option<usize>,
+    ) -> Result<String> {
         if let Some(hashes) = list {
             let rows = chat_list_snapshot(false)?;
             return Ok(candidates_json(id, &rows, hashes));
         }
-        let (messages, at_bottom) = read_chat(chat, usize::MAX, true)?;
+        if let Some(count) = history {
+            let (rows, bottom, restored) = read_chat(chat, count, ReadMode::History(count))?;
+            return Ok(history_json(id, &rows, bottom, restored));
+        }
+        let (messages, at_bottom, _) = read_chat(chat, usize::MAX, ReadMode::Preview)?;
         preview_json(id, &messages, at_bottom)
     }
 
@@ -2237,14 +2384,14 @@ end run
     /// messages already rendered on screen are returned — older history requires
     /// scrolling up in KakaoTalk first.
     pub fn read_via_ax(chat_display_name: &str, count: usize) -> Result<Vec<AxMessage>> {
-        Ok(read_chat(chat_display_name, count, false)?.0)
+        Ok(read_chat(chat_display_name, count, ReadMode::Visible)?.0)
     }
 
     fn read_chat(
         chat_display_name: &str,
         count: usize,
-        latest: bool,
-    ) -> Result<(Vec<AxMessage>, bool)> {
+        mode: ReadMode,
+    ) -> Result<(Vec<AxMessage>, bool, bool)> {
         let debug = std::env::var("OPENKAKAO_CLI_DEBUG").is_ok();
         let start = Instant::now();
         let pid = find_kakaotalk_pid()?;
@@ -2254,11 +2401,15 @@ end run
         open_chat_row(&app, chat_display_name)?;
 
         let deadline = Instant::now() + OPEN_CHAT_TIMEOUT;
-        let (mut messages, at_bottom) = loop {
+        // The history client waits 480s. Reserve time to restore the window and reply.
+        let history_deadline = start + Duration::from_secs(400);
+        let (mut messages, at_bottom, restored) = loop {
             if let Some(window) = find_chat_window(&app, chat_display_name)? {
-                let (msgs, at_bottom) = read_visible_messages(&window, latest)?;
-                if !msgs.is_empty() {
-                    break (msgs, at_bottom);
+                let page = read_visible_messages(&window, &mode, history_deadline)?;
+                if !page.0.is_empty()
+                    || (matches!(mode, ReadMode::History(_)) && Instant::now() >= deadline)
+                {
+                    break page;
                 }
                 if Instant::now() >= deadline {
                     use openkakao_cli::signed_request::{Code, SignedError};
@@ -2276,7 +2427,7 @@ end run
         if debug {
             eprintln!("[ax_send] read_via_ax: total {:?}", start.elapsed());
         }
-        Ok((messages, at_bottom))
+        Ok((messages, at_bottom, restored))
     }
 
     /// Send to exactly one chat and classify the result by commit point.
@@ -2540,12 +2691,110 @@ end run
             let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(
                 doc["candidates"],
-                serde_json::json!([["same",0],["same",null],["unique",1],["other",0]])
+                serde_json::json!([["same", 0], ["same", null], ["unique", 1], ["other", 0]])
             );
             let json = candidates_json("id", &rows, &[]);
             let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(doc["candidates"].as_array().unwrap().len(), 4);
             assert!(doc["candidates"][0][1].is_null());
+        }
+
+        #[test]
+        fn history_starts_at_latest_even_from_middle_and_restores() {
+            use std::cell::Cell;
+            let position = Cell::new(40usize);
+            let bottoms = Cell::new(0);
+            let page = |end: usize| {
+                (end.saturating_sub(10)..end)
+                    .map(|i| AxMessage {
+                        time: None,
+                        text: (i / 2).to_string(),
+                        outgoing: i % 4 < 2,
+                        incoming: i % 4 >= 2,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for n in [1, 5, 30, 100] {
+                position.set(40);
+                let (rows, bottom, restored) = collect_history(
+                    n,
+                    || {
+                        position.set(120);
+                        bottoms.set(bottoms.get() + 1);
+                        true
+                    },
+                    || Ok(page(position.get())),
+                    |rows| {
+                        position.set(position.get() - 6);
+                        prepend_page(rows, page(position.get()))
+                    },
+                )
+                .unwrap();
+                let expected: Vec<_> = (10..=120).step_by(10).flat_map(page).collect();
+                assert_eq!(rows, expected[expected.len() - n..]);
+                assert!(bottom && restored);
+                assert_eq!(position.get(), 120);
+            }
+            assert_eq!(bottoms.get(), 8);
+        }
+
+        #[test]
+        fn history_never_bridges_a_gap_and_restores_even_after_a_read_error() {
+            let row = |i: usize| AxMessage {
+                time: None,
+                text: i.to_string(),
+                incoming: true,
+                outgoing: false,
+            };
+            let (rows, bottom, restored) = collect_history(
+                30,
+                || false,
+                || Ok(vec![row(6), row(7)]),
+                |rows| prepend_page(rows, vec![row(1), row(2)]),
+            )
+            .unwrap();
+            assert_eq!(rows, vec![row(6), row(7)]);
+            assert!(!bottom && !restored);
+            let mut repeated = vec![row(1), row(1)];
+            assert!(!prepend_page(
+                &mut repeated,
+                vec![row(0), row(1), row(1), row(1)]
+            ));
+            assert!(!prepend_page(&mut repeated, vec![row(0), row(2), row(1)]));
+            let mut moves = 0;
+            assert!(collect_history(
+                30,
+                || {
+                    moves += 1;
+                    true
+                },
+                || Err(anyhow!("AX")),
+                |_| panic!()
+            )
+            .is_err());
+            assert_eq!(moves, 2);
+        }
+
+        #[test]
+        fn history_size_cap_preserves_whole_newest_rows() {
+            let mut rows = vec![
+                AxMessage {
+                    time: None,
+                    text: "0".repeat(12000),
+                    incoming: false,
+                    outgoing: true,
+                };
+                100
+            ];
+            let json = history_json("id", &rows, true, true);
+            assert!(json.len() > 1024 * 1024);
+            let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc["rows"].as_array().unwrap().len(), 100);
+            rows[0].text = "0".repeat(4 * 1024 * 1024);
+            let json = history_json("id", &rows, true, true);
+            assert!(json.len() + 12 < 4 * 1024 * 1024);
+            let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc["rows"].as_array().unwrap().len(), 99);
         }
 
         #[test]
@@ -2681,7 +2930,12 @@ mod stub {
         ))
     }
 
-    pub fn preview_via_ax(_chat: &str, _id: &str, _group: Option<&[String]>) -> Result<String> {
+    pub fn preview_via_ax(
+        _chat: &str,
+        _id: &str,
+        _group: Option<&[String]>,
+        _history: Option<usize>,
+    ) -> Result<String> {
         Err(anyhow!("preview requires macOS"))
     }
 
