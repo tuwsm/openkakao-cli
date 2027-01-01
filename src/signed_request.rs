@@ -16,6 +16,10 @@
 //! Legacy v1 keeps its original domain and fields (no kind or history).
 //! It is reserved for the existing strict-name route. No v3 action can select it.
 //! A preview uses kind "preview", empty body and confirm, and an empty history.
+//! "group-preview" is read-only too. room is the archive ID, history carries
+//! up to five sets of notification hashes (sender, incoming text, two
+//! sender-prefixed forms). Sends still use the exact display name and
+//! visible bubble hashes, never an archive ID.
 //! Signed bytes: `msgcap-send-v3` followed, for each of kind, platform, room, body, id, iat,
 //! exp, confirm and each history digest (in order), by `\n<byte length>:<utf-8 bytes>`. `iat`/`exp` are
 //! rendered as decimal. Length prefixes make the encoding injective.
@@ -330,6 +334,12 @@ pub struct Request {
     history: Vec<String>,
 }
 
+impl Request {
+    pub fn group_preview(&self) -> Option<&[String]> {
+        (self.kind == "group-preview").then_some(&self.history)
+    }
+}
+
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
@@ -406,6 +416,18 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
             ()
         }
         "preview" if body.is_empty() && confirm.is_empty() && history.is_empty() => (),
+        "group-preview"
+            if body.is_empty()
+                && confirm.is_empty()
+                && room.len() <= 40
+                && room != "0"
+                && room.bytes().all(|c| c.is_ascii_alphanumeric())
+                && (4..=20).contains(&history.len())
+                && history.len().is_multiple_of(4)
+                && history.iter().all(|d| is_lower_hex(d, 64)) =>
+        {
+            ()
+        }
         "send"
             if !body.trim().is_empty()
                 && is_lower_hex(&confirm, 64)
@@ -595,7 +617,7 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn screen_hash(direction: &str, text: &str) -> String {
+pub fn screen_hash(direction: &str, text: &str) -> String {
     let normalized = icu_normalizer::ComposingNormalizer::new_nfc().normalize(text);
     let text = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     hex::encode(Sha256::digest(format!(
@@ -907,7 +929,7 @@ where
     if gate(&req).is_err() {
         return (Code::AllowlistDenied, None);
     }
-    if req.kind == "preview" {
+    if req.kind == "preview" || req.group_preview().is_some() {
         return match preview(&req) {
             Ok(()) => (Code::PreviewOk, None),
             Err(e) => classify_send_error_why(&e),
@@ -1180,6 +1202,20 @@ mod tests {
         assert_eq!(
             sign(&preview, &key),
             "82de6e098e1ff6390ae7f9867955b2b53fb488e0fc225341097358a26bffd4ff"
+        );
+        preview.kind = "group-preview".into();
+        preview.room = "12345".into();
+        for (title, body) in [("fixture", "ok"), ("fixture2", "earlier")] {
+            preview.history.extend([
+                screen_hash("sender", title),
+                screen_hash("in", body),
+                screen_hash("in", &format!("{title}: {body}")),
+                screen_hash("in", &format!("{title} : {body}")),
+            ]);
+        }
+        assert_eq!(
+            sign(&preview, &key),
+            "a99615034943e09dc14d0b2fb30559833c10fdc501317a9f1a48aacbf1f6902f"
         );
     }
 
@@ -1690,6 +1726,45 @@ mod tests {
         let mut t = request(NOW);
         t.kind = "preview".into();
         assert_rejected(&signed(&t), NOW, Code::ReqMalformed, 0);
+    }
+
+    #[test]
+    fn signed_group_preview_cannot_install_send_authorization() {
+        let mut r = request(NOW);
+        r.kind = "group-preview".into();
+        r.room = "12345".into();
+        r.body.clear();
+        r.confirm.clear();
+        r.history = vec![DIGEST.into(); 4];
+        let dir = tmp();
+        let raw = signed(&r);
+        let run = || {
+            process_actions(
+                &raw,
+                NOW,
+                dir.path(),
+                || Ok(Zeroizing::new(KEY.to_vec())),
+                |_| Ok(()),
+                |req| {
+                    assert_eq!(req.group_preview(), Some(r.history.as_slice()));
+                    let err = require_verified_send_at(&req.room, "", NOW, std::iter::empty())
+                        .unwrap_err();
+                    assert_eq!(classify_send_error(&err), Code::NoVerifiedRequest);
+                    Ok(())
+                },
+                |_| panic!("group preview reached send"),
+            )
+        };
+        assert_eq!(run().0, Code::PreviewOk);
+        assert_eq!(run().0, Code::SigReplay);
+        let sig = sign(&r, &KEY);
+        r.history[1] = "11".repeat(32);
+        assert_rejected(&wire(&r, Some(&sig)), NOW, Code::SigMismatch, 1);
+        r.body = CANARY_BODY.into();
+        assert_rejected(&signed(&r), NOW, Code::ReqMalformed, 0);
+        r.body.clear();
+        r.history.pop();
+        assert_rejected(&signed(&r), NOW, Code::ReqMalformed, 0);
     }
 
     #[test]
