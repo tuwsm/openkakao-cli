@@ -16,6 +16,7 @@
 //! Legacy v1 keeps its original domain and fields (no kind or history).
 //! It is reserved for the existing strict-name route. No v3 action can select it.
 //! A preview uses kind "preview", empty body and confirm, and an empty history.
+//! "history" reads a signed decimal row count (1..=100) in history[0].
 //! "group-list" is read-only too. room is the archive ID, history carries
 //! up to five sets of notification hashes (incoming text, two
 //! sender-prefixed forms). Sends still use the exact display name and
@@ -336,6 +337,10 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn history_limit(&self) -> Option<usize> {
+        (self.kind == "history").then(|| self.history[0].parse().expect("validated count"))
+    }
+
     pub fn group_list(&self) -> Option<&[String]> {
         (self.kind == "group-list").then_some(&self.history)
     }
@@ -418,6 +423,16 @@ fn parse(raw: &[u8]) -> Result<(Request, String), SignedError> {
         }
         "preview" | "group-chosen"
             if body.is_empty() && confirm.is_empty() && history.is_empty() =>
+        {
+            ()
+        }
+        "history"
+            if body.is_empty()
+                && confirm.is_empty()
+                && history.len() == 1
+                && history[0]
+                    .parse::<usize>()
+                    .is_ok_and(|n| (1..=100).contains(&n) && n.to_string() == history[0]) =>
         {
             ()
         }
@@ -943,7 +958,10 @@ where
     if gate(&req).is_err() {
         return (Code::AllowlistDenied, None);
     }
-    if matches!(req.kind.as_str(), "preview" | "group-list" | "group-chosen") {
+    if matches!(
+        req.kind.as_str(),
+        "preview" | "group-list" | "group-chosen" | "history"
+    ) {
         return match preview(&req) {
             Ok(()) => (Code::PreviewOk, None),
             Err(e) => classify_send_error_why(&e),
@@ -1218,8 +1236,15 @@ mod tests {
             sign(&preview, &key),
             "82de6e098e1ff6390ae7f9867955b2b53fb488e0fc225341097358a26bffd4ff"
         );
-        preview.kind = "group-list".into();
         preview.room = "12345".into();
+        preview.kind = "history".into();
+        preview.history = vec!["100".into()];
+        assert_eq!(
+            sign(&preview, &key),
+            "15c9e35700d504db960e6252f080bdab8b0d175405936a5d98d6c3e8c4559485"
+        );
+        preview.kind = "group-list".into();
+        preview.history.clear();
         for (title, body) in [("fixture", "ok"), ("fixture2", "earlier")] {
             preview.history.extend([
                 screen_hash("in", body),
@@ -1702,6 +1727,45 @@ mod tests {
         assert_eq!(denied(r.exp + 1), Code::SigExpired);
         assert_eq!(denied(NOW), Code::AllowlistDenied);
         assert_eq!(denied(NOW), Code::SigReplay);
+    }
+
+    #[test]
+    fn signed_history_is_read_only_and_count_is_authenticated() {
+        let mut r = request(NOW);
+        r.kind = "history".into();
+        r.body.clear();
+        r.confirm.clear();
+        r.history = vec!["30".into()];
+        let raw = signed(&r);
+        let result = process_actions(
+            &raw,
+            NOW,
+            tmp().path(),
+            || Ok(Zeroizing::new(KEY.to_vec())),
+            |_| Ok(()),
+            |req| {
+                assert_eq!(req.history_limit(), Some(30));
+                assert!(!session_send_active());
+                Ok(())
+            },
+            |_| panic!("history reached send"),
+        );
+        assert_eq!(result.0, Code::PreviewOk);
+        let mut doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        doc["history"][0] = "31".into();
+        assert_rejected(
+            &serde_json::to_vec(&doc).unwrap(),
+            NOW,
+            Code::SigMismatch,
+            1,
+        );
+        for count in ["0", "101", "01", "-1", ""] {
+            r.history = vec![count.into()];
+            assert_rejected(&signed(&r), NOW, Code::ReqMalformed, 0);
+        }
+        r.history = vec!["1".into()];
+        r.body = "1".into();
+        assert_rejected(&signed(&r), NOW, Code::ReqMalformed, 0);
     }
 
     #[test]
