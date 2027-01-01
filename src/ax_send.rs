@@ -1820,6 +1820,20 @@ end run
         pub time: Option<String>,
         pub text: String,
         pub outgoing: bool,
+        incoming: bool,
+    }
+
+    // Missing/centered geometry is neither proof of receipt nor a reason to
+    // change the existing outgoing-bubble check after Return.
+    fn is_incoming(table: Option<(f64, f64)>, bubble: Option<(f64, f64)>) -> bool {
+        table.zip(bubble).is_some_and(|((x, width), (left, w))| {
+            x.is_finite()
+                && width.is_finite()
+                && w > 0.0
+                && left >= x
+                && left + w <= x + width
+                && left + w / 2.0 < x + width / 2.0
+        })
     }
 
     /// Scrape every message bubble currently rendered in a chat window's
@@ -1843,13 +1857,24 @@ end run
     }
 
     fn delivery_observations(table: &AXUIElement) -> Result<Vec<super::DeliveryObservation>> {
-        Ok(read_visible_messages_from_table(table)?
+        Ok(observations(read_visible_messages_from_table(table)?))
+    }
+
+    fn incoming_texts(messages: &[AxMessage]) -> impl Iterator<Item = &str> {
+        messages
+            .iter()
+            .filter(|m| m.incoming && !m.outgoing)
+            .map(|m| m.text.as_str())
+    }
+
+    fn observations(messages: Vec<AxMessage>) -> Vec<super::DeliveryObservation> {
+        messages
             .into_iter()
             .map(|message| super::DeliveryObservation {
                 text: message.text,
                 outgoing: message.outgoing,
             })
-            .collect())
+            .collect()
     }
 
     fn read_visible_messages_from_node(table: &AxNode) -> Vec<AxMessage> {
@@ -1877,6 +1902,10 @@ end run
                     time,
                     text,
                     outgoing,
+                    incoming: is_incoming(
+                        table.position_x.zip(table.width),
+                        bubble.position_x.zip(bubble.width),
+                    ),
                 })
             })
             .collect()
@@ -2184,7 +2213,7 @@ end run
             );
         }
 
-        let baseline = delivery_observations(&message_table)?;
+        let messages = read_visible_messages_from_table(&message_table)?;
 
         // Keep the signed-request boundary inside the one native transport
         // implementation, so a future command caller cannot reach a real AX send
@@ -2192,7 +2221,12 @@ end run
         // composer, and pre-send bubble baseline are known; the last check happens
         // immediately before the composer is changed: a verified signed request for
         // exactly this room and body must be installed (signed_request::process).
-        openkakao_cli::signed_request::require_verified_send(chat_display_name, message)?;
+        openkakao_cli::signed_request::require_verified_send(
+            chat_display_name,
+            message,
+            incoming_texts(&messages),
+        )?;
+        let baseline = observations(messages);
 
         // Bring KakaoTalk and the exact target window to the front first (same step the
         // photo path uses); an already-open chat window otherwise stays in the background
@@ -2356,6 +2390,32 @@ end run
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn history_excludes_outgoing_centered_and_unknown_bubbles() {
+            let table = Some((20.0, 100.0));
+            let left = Some((30.0, 40.0));
+            let message = |outgoing, incoming| AxMessage {
+                time: None,
+                text: "synthetic".into(),
+                outgoing,
+                incoming,
+            };
+            let mut rows = vec![message(true, false), message(false, false)];
+            assert_eq!(incoming_texts(&rows).count(), 0);
+            rows.push(message(false, is_incoming(table, left)));
+            assert_eq!(incoming_texts(&rows).collect::<Vec<_>>(), ["synthetic"]);
+            assert!(!is_incoming(None, left));
+            for bubble in [
+                None,
+                Some((70.0, 40.0)),
+                Some((50.0, 40.0)),
+                Some((30.0, 0.0)),
+                Some((0.0, 40.0)),
+            ] {
+                assert!(!is_incoming(table, bubble));
+            }
+        }
 
         #[test]
         fn open_chat_timeout_is_bounded() {
